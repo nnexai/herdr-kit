@@ -227,6 +227,16 @@ impl Host for System {
         fs::rename(&tmp, &path)?;
         Ok(())
     }
+    fn send_terminal(&self, address: &str, text: &str, only_if_idle: bool) -> Result<()> {
+        let mut args = vec!["send", "--json"];
+        if only_if_idle {
+            args.extend(["--if", "idle"]);
+        }
+        args.push(address);
+        args.push(text);
+        output(&mut hc(&args), 15, "hc send")?;
+        Ok(())
+    }
     fn reply(&self, pid: i32) -> Option<Reply> {
         read_json(&self.file(pid, ".reply.json"))
     }

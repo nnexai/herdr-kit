@@ -145,6 +145,10 @@ pub trait Host {
     fn image(&self, pid: i32) -> Option<Image>;
     fn presence(&self, pid: i32) -> Option<Presence>;
     fn send(&self, request: &Request) -> Result<()>;
+    /// Fallback terminal delivery (`hc send`) used only after plugin safety checks pass
+    /// when the plugin cannot submit `/restart` in-process (e.g. OMP 19.2+ without
+    /// `TUI.injectDebugInput`, or an older in-memory plugin on a deleted Homebrew image).
+    fn send_terminal(&self, address: &str, text: &str, only_if_idle: bool) -> Result<()>;
     fn reply(&self, pid: i32) -> Option<Reply>;
     /// Remove an unanswered request; it has expired by then anyway.
     fn withdraw(&self, pid: i32);
@@ -304,7 +308,10 @@ pub fn assess(host: &dyn Host, term: &Terminal, census: &Census) -> Row {
                     .is_some_and(|id| census.shared.contains(id)),
                 "session_shared",
             ),
-            (launcher.is_none(), "launcher_unresolved"),
+            // When the running executable was deleted by an upgrade (e.g. Homebrew Cellar),
+            // OMP's own `resolveExecutablePath()` falls back to `omp` on PATH, even if an
+            // older in-memory plugin did not include that fallback and reported `launcher: null`.
+            (launcher.is_none() && !image.deleted, "launcher_unresolved"),
             (
                 launcher.is_some_and(|l| {
                     (FileId {
@@ -534,16 +541,51 @@ fn one(host: &dyn Host, target: &Target, term: &Terminal, before: Presence) -> O
         }
         host.sleep_ms(POLL_MS);
     };
+    let mut used_terminal_fallback = false;
     if answer.outcome != "restarting" {
         let reason = answer.reason.unwrap_or_else(|| "refused".into());
-        return done("skipped", &reason, Value::Null);
+        let allow_terminal_fallback = reason == "composer_unavailable"
+            || (reason == "launcher_unresolved"
+                && host.image(pid).is_some_and(|i| i.deleted));
+        if !allow_terminal_fallback {
+            return done("skipped", &reason, Value::Null);
+        }
+        // Re-verify live plugin presence right before falling back to `hc send`.
+        let still_safe = host.presence(pid).is_some_and(|p| {
+            p.protocol == PROTOCOL
+                && p.pid == pid
+                && p.instance == before.instance
+                && p.start_time == before.start_time
+                && p.session_file == before.session_file
+                && p.session_saved
+                && p.idle
+                && !p.queued
+                && p.running_jobs == 0
+                && p.composer_empty
+                && p.replay_risk.is_none()
+        });
+        if !still_safe {
+            return done("skipped", "state_changed", Value::Null);
+        }
+        let only_if_idle = term
+            .status
+            .as_ref()
+            .is_some_and(|s| s.state == "idle");
+        if host
+            .send_terminal(&term.address, "/restart", only_if_idle)
+            .is_err()
+        {
+            return done("skipped", "terminal_send_refused", Value::Null);
+        }
+        used_terminal_fallback = true;
     }
     let before = answer.before.unwrap_or(before);
     let deadline = host.now_ms() + RESTART_TIMEOUT_MS;
     loop {
-        if let Some(reply) = host
-            .reply(pid)
-            .filter(|r| r.nonce.as_deref() == Some(&nonce))
+        if !used_terminal_fallback
+            && let Some(reply) = host
+                .reply(pid)
+                .filter(|r| r.nonce.as_deref() == Some(&nonce))
             && reply.outcome == "refused"
         {
             // The plugin took the request back before OMP accepted `/restart`.

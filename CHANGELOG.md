@@ -6,6 +6,12 @@
   `target_unverified`) from `herdr-kit omp restart` so upgrades to newer OMP
   releases are not blocked; preflight now checks `omp --help` for `--restore`
   and reports `target.restore_flag` without blocking.
+- Fix `herdr-kit omp restart` after Homebrew `omp` upgrades and on OMP 19.2+:
+  fall back to `omp` on `PATH` in `omp-plugin/extension.ts` when the old Cellar
+  `argv0` is deleted, and fall back to guarded `hc send --if idle <t> /restart`
+  after plugin safety checks pass when an older in-memory plugin reports
+  `launcher_unresolved` on a deleted image or OMP 19.2+ reports
+  `composer_unavailable`.
 
 - Let `herdr-kit omp restart --force` also restart eligible current-image
   sessions to load changed extensions, without relaxing safety checks; sessions

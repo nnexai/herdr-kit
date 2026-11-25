@@ -248,6 +248,19 @@ impl Host for Fake {
         }
         Ok(())
     }
+    fn send_terminal(&self, address: &str, text: &str, _only_if_idle: bool) -> Result<()> {
+        assert_eq!(text, "/restart");
+        let mut all = self.sessions.borrow_mut();
+        let s = all
+            .iter_mut()
+            .find(|s| s.term.address == address)
+            .expect("terminal exists");
+        if s.term.status.as_ref().is_some_and(|st| st.state == "blocked") {
+            bail!("terminal is blocked");
+        }
+        s.exec_at = Some(self.now.get() + 1_500);
+        Ok(())
+    }
     fn reply(&self, pid: i32) -> Option<Reply> {
         self.replies.borrow().get(&pid).cloned()
     }
@@ -649,4 +662,36 @@ fn newer_omp_versions_are_not_blocked_and_report_restore_flag() {
     let report = restart(&fake, &target, &Scope::All, None, &fake.cancel, true).unwrap();
     assert_eq!(count(&report, "restarted"), 3);
     assert_eq!(report["target"]["restore_flag"], false);
+}
+
+#[test]
+fn deleted_image_with_unresolved_launcher_and_composer_unavailable_use_terminal_fallback() {
+    let fake = Fake::new(vec![
+        // Homebrew deleted the old Cellar binary; old in-memory plugin reports launcher: null
+        // and refuses with launcher_unresolved.
+        with(old(1), |s| {
+            s.deleted = true;
+            s.presence.launcher = None;
+            s.bridge = Some(Bridge::Refuses("launcher_unresolved"));
+        }),
+        // Non-deleted binary with launcher: null must still be skipped.
+        with(old(2), |s| {
+            s.deleted = false;
+            s.presence.launcher = None;
+            s.bridge = Some(Bridge::Refuses("launcher_unresolved"));
+        }),
+        // OMP 19.2+ plugin passes all safety checks then returns composer_unavailable.
+        with(old(3), |s| {
+            s.bridge = Some(Bridge::Refuses("composer_unavailable"));
+        }),
+    ]);
+    let report = fake.run(Scope::All);
+    assert_eq!(
+        outcomes(&report),
+        vec![
+            ("t1".into(), "restarted".into(), "".into()),
+            ("t2".into(), "skipped".into(), "launcher_unresolved".into()),
+            ("t3".into(), "restarted".into(), "".into()),
+        ]
+    );
 }

@@ -24,8 +24,13 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { TUI } from "@oh-my-pi/pi-tui";
 import { type Entry, replayRisk } from "./transcript.ts";
+
+/** Legacy pi-tui shape (OMP 19.1); OMP 19.2+ passes ExtensionUiHost without these methods. */
+interface LegacyTui {
+	getFocused?(): unknown;
+	injectDebugInput?(data: string): void;
+}
 
 const PROTOCOL = 1;
 const POLL_MS = 500;
@@ -99,20 +104,25 @@ function writeAtomic(file: string, value: unknown): void {
 }
 
 /**
- * The executable `/restart` will exec, resolved as OMP resolves its launcher: argv0 when it
- * is an absolute path, else its PATH lookup. Stat follows symlinks, so an upgraded launcher
- * symlink reports the new image.
+ * The executable `/restart` will exec, matching OMP's `resolveRestartCmd` /
+ * `resolveExecutablePath`: argv0 when it is an absolute path (or its PATH lookup when bare),
+ * falling back to `omp` on PATH when the original launcher/Cellar path was removed by an
+ * upgrade. Stat follows symlinks, so an upgraded launcher symlink reports the new image.
  */
 function launcher(): { path: string; dev: number; ino: number } | undefined {
 	const argv0 = process.argv0;
-	const resolved = argv0.includes("/") ? (path.isAbsolute(argv0) ? argv0 : undefined) : Bun.which(argv0);
-	if (!resolved) return undefined;
-	try {
-		const st = fs.statSync(resolved);
-		return { path: resolved, dev: st.dev, ino: st.ino };
-	} catch {
-		return undefined;
+	const primary = argv0.includes("/") ? (path.isAbsolute(argv0) ? argv0 : undefined) : Bun.which(argv0);
+	const candidates = [primary, Bun.which("omp")];
+	for (const resolved of candidates) {
+		if (!resolved) continue;
+		try {
+			const st = fs.statSync(resolved);
+			return { path: resolved, dev: st.dev, ino: st.ino };
+		} catch {
+			// Try next candidate (e.g. Homebrew deleted old Cellar path on upgrade).
+		}
 	}
+	return undefined;
 }
 
 function hasText(component: unknown): component is { getText(): string } {
@@ -130,7 +140,7 @@ export default function herdrKitOmp(pi: ExtensionAPI) {
 	const loadedAt = Date.now();
 
 	let live: ExtensionContext | undefined;
-	let tui: TUI | undefined;
+	let tui: LegacyTui | undefined;
 	let usable = false;
 	let polling = false;
 	let lastPresence = "";
@@ -215,11 +225,13 @@ export default function herdrKitOmp(pi: ExtensionAPI) {
 		const exe = launcher();
 		if (!exe) return "launcher_unresolved";
 		if (exe.dev !== req.target.dev || exe.ino !== req.target.ino) return "launcher_not_target";
+		// `/restart` relaunches with `--restore`; refuse while it would find work to go on with.
+		const replay = risk(ctx, sessionFile);
+		if (replay) return replay;
 		if (!tui || typeof tui.getFocused !== "function" || typeof tui.injectDebugInput !== "function") {
 			return "composer_unavailable";
 		}
-		// `/restart` relaunches with `--restore`; refuse while it would find work to go on with.
-		return risk(ctx, sessionFile);
+		return undefined;
 	}
 
 	function serve(ctx: ExtensionContext): void {
@@ -235,7 +247,9 @@ export default function herdrKitOmp(pi: ExtensionAPI) {
 		fs.rmSync(requestFile, { force: true });
 		const nonce = typeof req.nonce === "string" ? req.nonce : null;
 		const refused = refusal(ctx, req);
-		if (refused) return reply(nonce, "refused", refused);
+		if (refused) {
+			return reply(nonce, "refused", refused, refused === "composer_unavailable" ? snapshot(ctx) : undefined);
+		}
 		const before = snapshot(ctx);
 		// Everything from here to the Enter runs without yielding, so no keystroke lands between.
 		ctx.ui.setEditorText(RESTART);
