@@ -31,16 +31,6 @@ const RESTART_TIMEOUT_MS: u64 = 60_000;
 const SETTLE_MS: u64 = 3_000;
 const POLL_MS: u64 = 200;
 
-/// `omp --version` of the releases whose `--restore` was checked to go on with nothing for
-/// a session the plugin admits. `/restart` always relaunches with `--restore`, and the new
-/// image runs it, so the plugin's guard is only a proof against these releases' rules
-/// (`hasRestorableTurn`, `restoreSubagents`). Any other target gets the census only.
-pub const RESTORE_VERIFIED: &[&str] = &["omp/19.1.1"];
-
-fn restore_verified(target: &Target) -> bool {
-    RESTORE_VERIFIED.contains(&target.version.as_str())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileId {
     pub dev: u64,
@@ -55,6 +45,8 @@ pub struct Target {
     #[serde(skip)]
     pub id: FileId,
     pub version: String,
+    /// Whether `omp --help` advertises `--restore`; informational only and never blocks restart.
+    pub restore_flag: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -399,7 +391,7 @@ pub fn status(
     let counts = summary(rows.iter().map(|r| r.action));
     Ok(json!({
         "target": target,
-        "restart_available": restore_verified(target),
+        "restart_available": true,
         "summary": counts,
         "terminals": rows,
     }))
@@ -436,14 +428,6 @@ pub fn restart(
 ) -> Result<Value> {
     let terms = host.terminals()?;
     caller(&terms, me)?;
-    if !restore_verified(target) {
-        bail!(
-            "target_unverified: {} relaunches sessions with a --restore not checked for replay \
-             (checked: {}); `herdr-kit omp status` still works",
-            target.version,
-            RESTORE_VERIFIED.join(", ")
-        );
-    }
     let mut census = Census::new(host, &terms, target, me);
     census.force = force;
     let order: Vec<&Terminal> = match scope {

@@ -130,7 +130,8 @@ impl Fake {
             path: "/bin/omp".into(),
             resolved: "/cellar/2/omp".into(),
             id: NEW,
-            version: RESTORE_VERIFIED[0].into(),
+            version: "omp/19.2.1".into(),
+            restore_flag: true,
         }
     }
     fn session(&self, pid: i32) -> Option<std::cell::RefMut<'_, Session>> {
@@ -636,18 +637,16 @@ fn coordinator_managed_callers_are_refused_before_anything_is_asked() {
 }
 
 #[test]
-fn a_target_whose_restore_was_not_checked_gets_the_census_but_no_restart() {
+fn newer_omp_versions_are_not_blocked_and_report_restore_flag() {
     let fake = Fake::new((1..=3).map(old).collect());
     let mut target = fake.target();
     target.version = "omp/99.0.0".into();
-    let err = restart(&fake, &target, &Scope::All, None, &fake.cancel, true).unwrap_err();
-    assert!(err.to_string().starts_with("target_unverified: omp/99.0.0"));
-    assert!(fake.asked().is_empty());
-    let report = status(&fake, &target, &[], None).unwrap();
-    assert_eq!(report["restart_available"], false);
-    assert_eq!(report["summary"]["restart"], 3);
-    assert_eq!(
-        status(&fake, &fake.target(), &[], None).unwrap()["restart_available"],
-        true
-    );
+    target.restore_flag = false;
+    let census = status(&fake, &target, &[], None).unwrap();
+    assert_eq!(census["restart_available"], true);
+    assert_eq!(census["target"]["restore_flag"], false);
+    assert_eq!(census["summary"]["restart"], 3);
+    let report = restart(&fake, &target, &Scope::All, None, &fake.cancel, true).unwrap();
+    assert_eq!(count(&report, "restarted"), 3);
+    assert_eq!(report["target"]["restore_flag"], false);
 }

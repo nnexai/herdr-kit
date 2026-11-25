@@ -100,6 +100,12 @@ pub fn target(explicit: Option<PathBuf>) -> Result<Target> {
     )?;
     let version = String::from_utf8_lossy(&version).trim().to_owned();
     ensure!(!version.is_empty(), "omp --version printed nothing");
+    let restore_flag = output(
+        Command::new(&path).arg("--help").stdin(Stdio::null()),
+        30,
+        "omp --help",
+    )
+    .is_ok_and(|help| String::from_utf8_lossy(&help).contains("--restore"));
     let id = FileId {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -114,6 +120,7 @@ pub fn target(explicit: Option<PathBuf>) -> Result<Target> {
         resolved,
         id,
         version,
+        restore_flag,
     })
 }
 

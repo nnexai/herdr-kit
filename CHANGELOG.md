@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Remove the baked-in OMP version allowlist (`RESTORE_VERIFIED` /
+  `target_unverified`) from `herdr-kit omp restart` so upgrades to newer OMP
+  releases are not blocked; preflight now checks `omp --help` for `--restore`
+  and reports `target.restore_flag` without blocking.
+
 - Let `herdr-kit omp restart --force` also restart eligible current-image
   sessions to load changed extensions, without relaxing safety checks; sessions
   without a loaded bridge are skipped and stay skipped on reruns until the

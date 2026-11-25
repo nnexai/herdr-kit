@@ -404,13 +404,9 @@ the target executable. Only then does it submit `/restart`.
 subagent it considers unfinished, and that cannot be switched off. So the
 plugin also refuses (`restorable_tail`, `restorable_subagent`) unless the
 session's branch and every subagent transcript below it end in a finished
-answer or a recorded normal exit, a rule stricter than OMP's own. Because the
-new image runs that `--restore`, `restart` only runs for targets whose
-`--restore` rules were checked against this guard (`RESTORE_VERIFIED` in
-`crates/kit-manager/src/omp.rs`, currently `omp/19.1.1`); any other target
-fails with `target_unverified` and `status` reports `restart_available:
-false`. Re-check `session/exit-diagnostics.ts` and `task/restore.ts` of a new
-release before adding it.
+answer or a recorded normal exit, a rule stricter than OMP's own. Preflight
+checks `omp --help` for `--restore` and reports `target.restore_flag` in JSON
+output, without blocking restarts on a baked-in OMP version list.
 
 Runs are serial and hold a lock. Every session is re-checked right before it
 is asked; afterwards the same process must run the target image with the same
