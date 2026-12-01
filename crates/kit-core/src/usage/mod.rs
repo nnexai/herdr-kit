@@ -110,12 +110,9 @@ const OMP_PROVIDERS: [QuotaProvider; 3] = [
     QuotaProvider::Copilot,
 ];
 const ANTIGRAVITY_PROVIDERS: [QuotaProvider; 1] = [QuotaProvider::Antigravity];
-const PROVIDERS: [QuotaProvider; 4] = [
-    QuotaProvider::Codex,
-    QuotaProvider::Claude,
-    QuotaProvider::Copilot,
-    QuotaProvider::Antigravity,
-];
+const PROVIDERS: [QuotaProvider; 3] = OMP_PROVIDERS;
+// Paused until Antigravity usage collection is supported by Google.
+const ANTIGRAVITY_COLLECTION_ENABLED: bool = false;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,7 +203,7 @@ pub async fn snapshot(
         return Ok(response(&value, started, true));
     }
     let omp_due = due(&value.omp, started, agents_working);
-    let agy_due = due(&value.antigravity, started, agents_working);
+    let agy_due = ANTIGRAVITY_COLLECTION_ENABLED && due(&value.antigravity, started, agents_working);
     if omp_due || agy_due {
         if omp_due {
             begin_attempt(&mut value.omp, &OMP_PROVIDERS, started);

@@ -92,7 +92,7 @@ export function groups(p, now, offline = false) {
   return [...map.values()];
 }
 export function views(snapshot, now, offline = false) {
-  return ORDER.map(name => { const provider = snapshot?.providers.find(p => p.provider === name) ?? {provider:name,state:'pending',error:null,fetched_at_ms:null,stale:false,accounts:[]}; return {provider, name:name[0].toUpperCase()+name.slice(1), segments:groups(provider,now,offline)}; });
+  return ORDER.filter(name => name !== 'antigravity').map(name => { const provider = snapshot?.providers.find(p => p.provider === name) ?? {provider:name,state:'pending',error:null,fetched_at_ms:null,stale:false,accounts:[]}; return {provider, name:name[0].toUpperCase()+name.slice(1), segments:groups(provider,now,offline)}; });
 }
 export function bestSegment(segments, freshOnly = false) {
   return segments.filter(s => !freshOnly || !s.stale).reduce((best,s) => !best || (s.used ?? -1) > (best.used ?? -1) ? s : best,null);

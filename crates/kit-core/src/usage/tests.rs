@@ -139,7 +139,10 @@ async fn private_cache_and_single_collector() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("cache");
     let exe = temp.path().join("omp");
-    let missing_agy = temp.path().join("missing-agy");
+    let missing_agy = temp.path().join("agy");
+    let agy_calls = temp.path().join("agy-calls");
+    std::fs::write(&missing_agy, format!("#!/bin/sh\nprintf x > '{}'\n", agy_calls.display())).unwrap();
+    std::fs::set_permissions(&missing_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
     let calls = temp.path().join("calls");
     let payload = serde_json::json!({"reports":[report("github-copilot", now(), serde_json::json!({"unit":"credits","used":4,"limit":8000}))]});
     std::fs::write(
@@ -166,6 +169,8 @@ async fn private_cache_and_single_collector() {
         QuotaProviderState::Available
     );
     assert_eq!(std::fs::read(&calls).unwrap(), b"x");
+    assert!(!agy_calls.exists(), "Antigravity collector must remain disabled");
+    assert!(read_cached(&root, now()).providers.iter().all(|p| p.provider != QuotaProvider::Antigravity));
     assert_eq!(
         std::fs::metadata(root.join("snapshot.json"))
             .unwrap()
@@ -194,10 +199,7 @@ async fn cache_rejects_symlinks_without_touching_target() {
         out.providers[0].error,
         Some(QuotaErrorCode::CacheUnavailable)
     );
-    assert_eq!(
-        out.providers[3].error,
-        Some(QuotaErrorCode::CacheUnavailable)
-    );
+    assert_eq!(out.providers.len(), 3);
     assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched");
 }
 
@@ -393,83 +395,3 @@ fn antigravity_edge_cases_and_rfc3339_parsing() {
     assert_eq!(parse::parse_rfc3339_ms("2026-02-29T00:00:00Z"), None);
 }
 
-#[tokio::test]
-async fn sources_collect_independently_and_isolate_failures() {
-    let temp = tempfile::tempdir().unwrap();
-    let ok_omp = temp.path().join("ok-omp");
-    let ok_agy = temp.path().join("ok-agy");
-    let fail_exe = temp.path().join("fail");
-    let signed_out_agy = temp.path().join("signed-out-agy");
-
-    let omp_payload = serde_json::json!({"reports":[report("github-copilot", now(), serde_json::json!({"unit":"credits","used":4,"limit":8000}))]});
-    std::fs::write(&ok_omp, format!("#!/bin/sh\nprintf '%s' '{omp_payload}'\n")).unwrap();
-    std::fs::write(
-        &ok_agy,
-        format!("#!/bin/sh\nprintf '%s' '{}'\n", agy_payload()),
-    )
-    .unwrap();
-    std::fs::write(&fail_exe, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::write(
-        &signed_out_agy,
-        "#!/bin/sh\necho 'Please log in first' >&2\nexit 1\n",
-    )
-    .unwrap();
-    for exe in [&ok_omp, &ok_agy, &fail_exe, &signed_out_agy] {
-        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    let both = snapshot(&temp.path().join("c1"), false, Some(&ok_omp), Some(&ok_agy))
-        .await
-        .unwrap();
-    assert_eq!(both.providers[2].state, QuotaProviderState::Available);
-    assert_eq!(both.providers[3].provider, QuotaProvider::Antigravity);
-    assert_eq!(both.providers[3].state, QuotaProviderState::Available);
-    assert_eq!(both.providers[3].accounts[0].limits.len(), 5);
-
-    let omp_fails = snapshot(
-        &temp.path().join("c2"),
-        false,
-        Some(&fail_exe),
-        Some(&ok_agy),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        omp_fails.providers[0].state,
-        QuotaProviderState::Unavailable
-    );
-    assert_eq!(omp_fails.providers[0].error, Some(QuotaErrorCode::Failed));
-    assert_eq!(omp_fails.providers[3].state, QuotaProviderState::Available);
-
-    let agy_fails = snapshot(
-        &temp.path().join("c3"),
-        false,
-        Some(&ok_omp),
-        Some(&fail_exe),
-    )
-    .await
-    .unwrap();
-    assert_eq!(agy_fails.providers[2].state, QuotaProviderState::Available);
-    assert_eq!(
-        agy_fails.providers[3].state,
-        QuotaProviderState::Unavailable
-    );
-    assert_eq!(agy_fails.providers[3].error, Some(QuotaErrorCode::Failed));
-
-    let agy_logged_out = snapshot(
-        &temp.path().join("c4"),
-        false,
-        Some(&ok_omp),
-        Some(&signed_out_agy),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        agy_logged_out.providers[3].state,
-        QuotaProviderState::NotSignedIn
-    );
-    assert_eq!(
-        agy_logged_out.providers[3].error,
-        Some(QuotaErrorCode::NotSignedIn)
-    );
-}

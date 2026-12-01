@@ -16,8 +16,8 @@ This is not a Herdr fork or browser frontend.
 Requirements: Linux or macOS (Windows is not supported), Rust/Cargo, Git, tar,
 `hc` and `herdr-app`. Agent harnesses are optional and per machine: OMP runs
 the built-in coordinator and delegate roles and reports Codex/Claude/Copilot
-usage, and the Antigravity CLI (`agy`) reports Antigravity usage when it is
-installed. The JavaScript runs inside Herdr's GPUI host, not Node. Node is
+usage. Antigravity usage collection is currently disabled. The JavaScript runs
+inside Herdr's GPUI host, not Node. Node is
 only needed for the pure model tests.
 
 Each machine is a separate, independent installation with its own data
@@ -173,13 +173,11 @@ narrow). Escape/Close dismisses it. Narrow bars omit the provider name instead
 of shrinking the text; the command-palette shortcut still works.
 
 Rust runs `omp usage --json --redact --no-extensions` for Codex, Claude and
-Copilot, and `agy -p /usage --output-format json --print-timeout 25s` for
-Antigravity, keeping only anonymous allowlisted quotas. OMP and `agy` own
-authentication and may refresh their existing credentials; herdr-kit does not
-read credentials or make separate provider quota calls. Each source tracks its
-own cadence and failure backoff independently. Override source discovery with
-`KIT_USAGE_OMP_EXECUTABLE` / `kit-usage snapshot --omp-executable PATH` and
-`KIT_USAGE_AGY_EXECUTABLE` / `kit-usage snapshot --agy-executable PATH`.
+Copilot, keeping only anonymous allowlisted quotas. OMP owns authentication and
+may refresh its existing credentials; herdr-kit does not read credentials or
+make separate provider quota calls. Antigravity usage collection is disabled.
+Override OMP source discovery with `KIT_USAGE_OMP_EXECUTABLE` or
+`kit-usage snapshot --omp-executable PATH`.
 
 ```sh
 <data-dir>/bin/kit-usage snapshot --json --agents-working
@@ -436,8 +434,7 @@ that can also relaunch with `--resume` instead of `--restore`.
 - `omp-plugin/`: opt-in OMP plugin answering `herdr-kit omp restart`.
 - `crates/kit-coord/`: independent coordinator CLI, engine, roles and fixtures.
 - `mods/kit-coord/`: independent native status source and strip.
-- `crates/kit-usage/`: independent usage CLI, bounded OMP and Antigravity
-  adapters and cache.
+- `crates/kit-usage/`: independent usage CLI, bounded OMP adapter and cache.
 - `crates/kit-deck/`: standalone OpenDeck (OpenAction) Stream Deck plugin and CLI.
 - `crates/kit-manager/src/manager/`: selected builds/receipts/activation/recovery.
 - `mods/kit-usage/`: native GPUI presentation and pure view model.
@@ -459,7 +456,7 @@ The suite's layout composes `kit-coord` and `kit-usage` together. Standalone
 
 `crates/kit-deck/` provides a standalone Rust OpenAction plugin (`dev.herdr.kit.sdPlugin`)
 for Stream Deck hardware via OpenDeck, surfacing live `hc` agents, Coordinator
-needs-you inbox items, quick replies, and Codex/Claude/Copilot/Antigravity
+needs-you inbox items, quick replies, and Codex/Claude/Copilot
 usage gauges without reading provider credentials:
 
 ```sh

@@ -64,7 +64,8 @@ test('antigravity snapshots decode cleanly, preserve group buckets, and format l
  assert.equal(label(agyLimits[3]), 'Gemini Argon Weekly');
  const agyGroups = groups(decoded.providers[3], now);
  assert.equal(agyGroups.length, 4);
- assert.equal(summary(views(decoded, now)).name, 'Antigravity');
+ assert.equal(summary(views(decoded, now)).name, 'Claude');
+ assert.equal(views(decoded, now).some(v => v.provider.provider === 'antigravity'), false);
  assert.equal(errorText('source_missing', 'antigravity'), 'Antigravity CLI (agy) not found');
  assert.equal(errorText('not_signed_in', 'antigravity'), 'Not signed in to Antigravity');
  assert.equal(errorText('source_missing', 'codex'), 'OMP usage source not found');
@@ -92,17 +93,16 @@ test('hoverSummary stays concise while preserving peak provider, credits, stale 
  };
  const vm = hoverSummary(views(s, now), s);
  assert.equal(vm.state, 'ready');
- assert.equal(vm.provider, 'Antigravity');
- assert.equal(vm.window, 'Gemini Weekly');
- assert.equal(vm.amount, '56.23%');
- assert.equal(vm.providerCount, 4);
- assert.equal(vm.additional, 3);
- assert.match(vm.hint, /4 providers/);
- // Concise summary: does not dump other providers or all windows into hover text.
- assert.doesNotMatch(vm.tooltip, /Codex|Claude & GPT|Gemini Argon/);
+ assert.equal(vm.provider, 'Claude');
+ assert.equal(vm.window, '7d');
+ assert.equal(vm.amount, '46%');
+ assert.equal(vm.providerCount, 3);
+ assert.equal(vm.additional, 2);
+ assert.match(vm.hint, /3 providers/);
+ assert.doesNotMatch(vm.tooltip, /Antigravity|Codex/);
  assert.ok(vm.tooltip.length < 90);
- assert.match(vm.accessibilityLabel, /Antigravity Gemini Weekly 56\.23% used/);
- assert.match(vm.accessibilityLabel, /4 providers/);
+ assert.match(vm.accessibilityLabel, /Claude 7d 46% used/);
+ assert.match(vm.accessibilityLabel, /3 providers/);
 
  const offlineVm = hoverSummary(views(s, now, true), s, { offline: true });
  assert.equal(offlineVm.stale, true);

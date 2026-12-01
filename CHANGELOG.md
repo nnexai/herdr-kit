@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pause Antigravity usage collection and hide its limits until supported usage
+  access is available.
+
 - Remove the baked-in OMP version allowlist (`RESTORE_VERIFIED` /
   `target_unverified`) from `herdr-kit omp restart` so upgrades to newer OMP
   releases are not blocked; preflight now checks `omp --help` for `--restore`
