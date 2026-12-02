@@ -108,13 +108,31 @@ pub(super) fn launch_failed(
     task: &TaskId,
     error: &anyhow::Error,
 ) -> Result<()> {
-    let mut lock = j.lock()?;
+    abandon_launch(
+        &mut j.lock()?,
+        &c.actor(),
+        ctx.now(),
+        ws,
+        task,
+        &format!("launch failed: {error}"),
+    )
+}
+/// Close a task whose launch never happened and release its intents.
+pub(super) fn abandon_launch(
+    lock: &mut super::journal::Locked<'_>,
+    actor: &super::kinds::Actor,
+    now: u64,
+    ws: &WsId,
+    task: &TaskId,
+    reason: &str,
+) -> Result<()> {
     let mut entries = vec![(
         Some(ws.clone()),
         Some(task.clone()),
         Kind::TaskClosed {
-            reason: format!("launch failed: {error}"),
+            reason: reason.into(),
             outcome: Some(TaskOutcome::Abandoned),
+            remote: None,
         },
     )];
     for intent in lock
@@ -133,7 +151,7 @@ pub(super) fn launch_failed(
             },
         ));
     }
-    lock.append(&c.actor(), ctx.now(), entries)?;
+    lock.append(actor, now, entries)?;
     Ok(())
 }
 pub fn ws_open(ctx: &Ctx, c: &Caller, a: &cli::WsOpen) -> Result<Value> {
@@ -788,7 +806,11 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
         (
             Some(ws.clone()),
             Some(p.id.clone()),
-            Kind::TaskClosed { reason, outcome },
+            Kind::TaskClosed {
+                reason,
+                outcome,
+                remote: None,
+            },
         )
     };
     let space_resource = || {
@@ -1033,29 +1055,15 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
     match live_terminal(ctx, t)? {
         Some(term) => {
             live_destination(&state, &term, t, space)?;
-            send_to_terminal(ctx, c, &j, t, &term, &path, &message, &|| Ok(()))
+            send_to_terminal(ctx, c, &j, t, &term, &path, &message)
         }
         None => resume_with_message(ctx, c, &j, &state, t, path, message),
     }
 }
 
-/// Deliver to the task's running agent: steer a working steering-enabled turn
-/// (OMP or steering-enabled Antigravity CLI), otherwise start a new turn once
-/// the agent is ready for one. `verify` confirms the agent's identity last,
-/// right before the send is recorded and made.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn send_to_terminal(
-    ctx: &Ctx,
-    c: &Caller,
-    j: &Journal,
-    t: &Task,
-    term: &Term,
-    path: &Path,
-    message: &str,
-    verify: &dyn Fn() -> Result<()>,
-) -> Result<Value> {
-    let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
-    let _terminal_guard = ctx.terminal_lock(&term.address)?;
+/// Whether a message to the task's running agent steers its working turn;
+/// refused when the agent can be neither steered nor given a new turn now.
+pub(super) fn delivery_steers(ctx: &Ctx, t: &Task, term: &Term) -> Result<bool> {
     let working_ready =
         term.live() && term.word() == Some("working") && term.turn >= 1 && term.reported;
     let app = term
@@ -1079,7 +1087,24 @@ pub(super) fn send_to_terminal(
     if !steered {
         send_guard(term)?;
     }
-    verify()?;
+    Ok(steered)
+}
+
+/// Deliver to the task's running agent: steer a working steering-enabled turn
+/// (OMP or steering-enabled Antigravity CLI), otherwise start a new turn once
+/// the agent is ready for one.
+fn send_to_terminal(
+    ctx: &Ctx,
+    c: &Caller,
+    j: &Journal,
+    t: &Task,
+    term: &Term,
+    path: &Path,
+    message: &str,
+) -> Result<Value> {
+    let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
+    let _terminal_guard = ctx.terminal_lock(&term.address)?;
+    let steered = delivery_steers(ctx, t, term)?;
     fs::write(path, message)?;
     let mut l = j.lock()?;
     let current = l
@@ -1292,6 +1317,7 @@ pub fn task_close(
     task: &TaskId,
     reason: &str,
     outcome: Option<TaskOutcome>,
+    discard_unread: bool,
 ) -> Result<Value> {
     if matches!(c, Caller::Coordinator) && outcome.is_none() {
         return Err(refuse(
@@ -1300,13 +1326,24 @@ pub fn task_close(
         ));
     }
     let j = ctx.journal()?;
-    let mut l = j.lock()?;
-    let t = l
-        .state()
+    let state = j.read_state()?;
+    let t = state
         .tasks
         .get(task)
         .ok_or_else(|| refuse("unknown_task", "unknown task"))?;
     if t.state == TaskState::Closed {
+        return Err(refuse("task_closed", "task already closed"));
+    }
+    if t.host.is_some() {
+        return super::remote_place::task_close(ctx, c, &j, t, reason, outcome, discard_unread);
+    }
+    let mut l = j.lock()?;
+    if l
+        .state()
+        .tasks
+        .get(task)
+        .is_none_or(|t| t.state == TaskState::Closed)
+    {
         return Err(refuse("task_closed", "task already closed"));
     }
     let ws = t.ws.clone();
@@ -1319,6 +1356,7 @@ pub fn task_close(
             Kind::TaskClosed {
                 reason: reason.into(),
                 outcome,
+                remote: None,
             },
         )],
     )?;

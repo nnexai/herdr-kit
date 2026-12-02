@@ -199,6 +199,9 @@ pub struct ResourceRef {
     pub space: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    /// The original placement of a remote task's tab intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemotePlacement>,
 }
 impl ResourceRef {
     /// A resource identified only by type and name; callers fill in what applies.
@@ -215,6 +218,7 @@ impl ResourceRef {
             create_branch: None,
             space: None,
             tab: None,
+            remote: None,
         }
     }
 }
@@ -244,19 +248,60 @@ pub struct HostRef {
     pub machine: String,
     pub core_id: String,
 }
-/// What proves that a remote process is the one that was started: its
-/// process start time and the boot of the host it runs on.
+/// A process on a delegate host: its local terminal, pid, terminal creation
+/// time, process start time and host boot. Equal values prove it is the same
+/// process; created_ms and labels alone survive a host reboot and do not.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Incarnation {
+    pub terminal: String,
+    pub pid: u32,
+    pub created_ms: u64,
     pub starttime: u64,
     pub boot_id: String,
 }
-/// How a remote delegate is told to report: the host's own CLI and result path.
+/// The immutable binding of a remote task to the agent its host launched:
+/// the pinned core, the original incarnation, and how the agent reports.
+/// It is never cleared, so reports filed before a loss still validate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStart {
+    pub core_id: String,
     pub incarnation: Incarnation,
     pub cli: String,
     pub result: PathBuf,
+    pub exe: PathBuf,
+}
+/// A checkout's identity on its host: canonical top level and git common dir.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkout {
+    pub toplevel: PathBuf,
+    pub common_dir: PathBuf,
+}
+/// Where a remote task was placed, recorded before any host call; recovery
+/// uses only this, never the workstream's current folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePlacement {
+    pub machine: String,
+    pub core_id: String,
+    /// The Space id on the host, without the machine qualifier.
+    pub space: String,
+    pub cwd: PathBuf,
+    pub role: String,
+    pub brief_sha256: String,
+    /// What the host's `prepare` resolved, once recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Checkout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<PathBuf>,
+}
+/// How a remote task's host outbox was settled when the task closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteClose {
+    /// The last entry the sealed host accepted, all ingested before closing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_seq: Option<u64>,
+    /// The person closed without reading what the unreachable host still holds.
+    #[serde(default)]
+    pub discard_unread: bool,
 }
 /// The host outbox entry a journal entry was ingested from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,7 +465,35 @@ pub enum Kind {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<TaskOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteClose>,
     },
+    /// The host accepted a remote task's brief and resolved its checkout and program.
+    #[serde(rename = "task.remote_prepared")]
+    TaskRemotePrepared {
+        cwd: PathBuf,
+        checkout: Checkout,
+        exe: PathBuf,
+    },
+    /// A remote launch whose agent cannot be proven to be ours: retained,
+    /// never sent to, never ended, and shown to the person.
+    #[serde(rename = "task.remote_ambiguous")]
+    TaskRemoteAmbiguous { reason: String },
+    /// A host outbox entry that can never be ingested, rejected for good.
+    #[serde(rename = "task.remote_rejected")]
+    TaskRemoteRejected { seq: u64, reason: String },
+    /// Host records of a remote task still to be removed, or removed.
+    #[serde(rename = "task.remote_cleanup")]
+    TaskRemoteCleanup { pending: bool, summary: String },
+    /// A follow-up to a remote agent is about to be delivered.
+    #[serde(rename = "task.send_pending")]
+    TaskSendPending { message: PathBuf, terminal: String },
+    /// A follow-up was certainly not delivered.
+    #[serde(rename = "task.send_failed")]
+    TaskSendFailed { reason: String },
+    /// A follow-up may or may not have reached the agent.
+    #[serde(rename = "task.send_unconfirmed")]
+    TaskSendUnconfirmed { reason: String },
     #[serde(rename = "task.turn")]
     TaskTurn {
         turn: u64,
@@ -597,6 +670,13 @@ impl Kind {
             Self::TaskDormant { .. } => "task.dormant",
             Self::TaskHost { .. } => "task.host",
             Self::TaskClosed { .. } => "task.closed",
+            Self::TaskRemotePrepared { .. } => "task.remote_prepared",
+            Self::TaskRemoteAmbiguous { .. } => "task.remote_ambiguous",
+            Self::TaskRemoteRejected { .. } => "task.remote_rejected",
+            Self::TaskRemoteCleanup { .. } => "task.remote_cleanup",
+            Self::TaskSendPending { .. } => "task.send_pending",
+            Self::TaskSendFailed { .. } => "task.send_failed",
+            Self::TaskSendUnconfirmed { .. } => "task.send_unconfirmed",
             Self::TaskTurn { .. } => "task.turn",
             Self::CoordTurn { .. } => "coord.turn",
             Self::CoordSent { .. } => "coord.sent",
@@ -637,7 +717,12 @@ impl Kind {
             | Self::TaskStartBlocked { .. }
             | Self::TaskDormant { .. }
             | Self::ReconcileFinding { .. }
+            | Self::TaskRemoteAmbiguous { .. }
+            | Self::TaskRemoteRejected { .. }
+            | Self::TaskSendFailed { .. }
+            | Self::TaskSendUnconfirmed { .. }
             | Self::WsRetained { .. } => true,
+            Self::TaskRemoteCleanup { pending, .. } => *pending,
             Self::TaskAttention { state, .. } => *state != AttentionState::Clear,
             Self::TaskHost { state, .. } => state != "connected",
             Self::InstructionSet { .. }

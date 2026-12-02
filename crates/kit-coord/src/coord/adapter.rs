@@ -381,7 +381,13 @@ impl Hc for ProcHc {
         if !result.status.success() && (mentions(&result.stdout) || mentions(&result.stderr)) {
             return Ok(None);
         }
-        Ok(Some(json(&checked(result)?)?))
+        let mut term: Term = json(&checked(result)?)?;
+        // A remote terminal asked for by core id is answered as `name/tN`;
+        // it keeps the address it was asked for.
+        if terminal.contains('/') {
+            term.address = terminal.to_owned();
+        }
+        Ok(Some(term))
     }
     fn list(&self, all: bool, label: Option<(&str, &str)>) -> Result<Vec<String>> {
         Ok(self.listing(all, label)?.terminals)

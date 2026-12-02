@@ -1899,6 +1899,7 @@ mod tests {
                         Kind::TaskClosed {
                             reason: "accepted".into(),
                             outcome: Some(TaskOutcome::Accepted),
+                            remote: None,
                         },
                     ),
                     (

@@ -1937,7 +1937,7 @@ None
 ## Open questions
 
 state: {
-  "fold_version": 11,
+  "fold_version": 12,
   "last_seq": 156,
   "last_ts_ms": 1800039801000,
   "workstreams": {
@@ -2048,9 +2048,13 @@ state: {
       "person_turns": 0,
       "working_ms": 0,
       "host": null,
-      "remote": null,
+      "remote_binding": null,
       "remote_seq": 0,
-      "host_state": null
+      "host_state": null,
+      "remote_ambiguous": null,
+      "remote_cleanup": null,
+      "remote_close": null,
+      "send_pending": null
     },
     "ws-bbbbbb-t1": {
       "id": "ws-bbbbbb-t1",
@@ -2106,9 +2110,13 @@ state: {
       "person_turns": 1,
       "working_ms": 0,
       "host": null,
-      "remote": null,
+      "remote_binding": null,
       "remote_seq": 0,
-      "host_state": null
+      "host_state": null,
+      "remote_ambiguous": null,
+      "remote_cleanup": null,
+      "remote_close": null,
+      "send_pending": null
     },
     "ws-bbbbbb-t2": {
       "id": "ws-bbbbbb-t2",
@@ -2164,9 +2172,13 @@ state: {
       "person_turns": 0,
       "working_ms": 0,
       "host": null,
-      "remote": null,
+      "remote_binding": null,
       "remote_seq": 0,
-      "host_state": null
+      "host_state": null,
+      "remote_ambiguous": null,
+      "remote_cleanup": null,
+      "remote_close": null,
+      "send_pending": null
     },
     "ws-bbbbbb-t3": {
       "id": "ws-bbbbbb-t3",
@@ -2222,9 +2234,13 @@ state: {
       "person_turns": 0,
       "working_ms": 0,
       "host": null,
-      "remote": null,
+      "remote_binding": null,
       "remote_seq": 0,
-      "host_state": null
+      "host_state": null,
+      "remote_ambiguous": null,
+      "remote_cleanup": null,
+      "remote_close": null,
+      "send_pending": null
     },
     "ws-bbbbbb-t4": {
       "id": "ws-bbbbbb-t4",
@@ -2283,9 +2299,13 @@ state: {
       "person_turns": 0,
       "working_ms": 0,
       "host": null,
-      "remote": null,
+      "remote_binding": null,
       "remote_seq": 0,
-      "host_state": null
+      "host_state": null,
+      "remote_ambiguous": null,
+      "remote_cleanup": null,
+      "remote_close": null,
+      "send_pending": null
     }
   },
   "resources": [

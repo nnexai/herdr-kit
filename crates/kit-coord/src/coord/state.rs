@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use super::ids::{TaskId, WsId};
 use super::kinds::{
     AttachmentKind, AttachmentMode, AttentionState, Check, Follows, HostRef, Outcome, RatingValue,
-    Rejected, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
+    Rejected, RemoteClose, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
 };
 
-pub const FOLD_VERSION: u32 = 11;
+pub const FOLD_VERSION: u32 = 12;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -180,15 +180,27 @@ pub struct Task {
     /// The enrolled machine of a remote task; `None` for a local one.
     #[serde(default)]
     pub host: Option<HostRef>,
-    /// How the current remote agent was started and must report.
+    /// The agent the host launched for this task; set once, never cleared.
     #[serde(default)]
-    pub remote: Option<RemoteStart>,
-    /// The highest host outbox entry already ingested.
+    pub remote_binding: Option<RemoteStart>,
+    /// The highest host outbox entry already ingested or rejected.
     #[serde(default)]
     pub remote_seq: u64,
     /// The host state of the open reachability episode; `None` while connected.
     #[serde(default)]
     pub host_state: Option<String>,
+    /// Why a remote launch could not be proven ours; such a task is never driven.
+    #[serde(default)]
+    pub remote_ambiguous: Option<String>,
+    /// Host records still to be removed once the host is reachable.
+    #[serde(default)]
+    pub remote_cleanup: Option<String>,
+    /// How the host outbox was settled when the task closed.
+    #[serde(default)]
+    pub remote_close: Option<RemoteClose>,
+    /// A follow-up recorded as pending and not yet confirmed or failed.
+    #[serde(default)]
+    pub send_pending: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

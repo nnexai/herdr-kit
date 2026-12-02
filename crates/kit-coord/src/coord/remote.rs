@@ -1,44 +1,66 @@
-//! Remote delegates: enrolment files, the host protocol's shared types, and
-//! the origin's client. The origin reaches an enrolled machine only through
-//! `hc exec --on <machine>` over Herdr's authenticated machine link, and
-//! trusts a reply only from the core id the machine is pinned to.
+//! Remote delegates: enrolment files, per-pairing keys, the signed envelope
+//! of the host protocol, and the origin's client.
+//!
+//! The origin reaches an enrolled machine only through `hc exec --on
+//! <core id>`. Herdr checks the remote core id on every connect, so an
+//! operation addressed by the pinned core id reaches that core or fails.
+//! Every request carries an HMAC over its header with the key shared by
+//! exactly this origin and this host, a destination, a timestamp and a
+//! nonce; every reply is signed with the same key and names the request it
+//! answers. Same-UID processes on either machine and trusted Herdr
+//! administration remain the operator's trust boundary.
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use kit_core::paths::{SymlinkMessage, no_links};
+use hmac::{Hmac, Mac};
+use kit_core::paths::{SymlinkMessage, no_links, write_atomic};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::Ctx;
-use super::adapter::{Exec, MachineInfo, error_kind};
+use super::adapter::{Exec, MachineInfo, Term, error_kind};
 use super::error;
-use super::kinds::{HostRef, Incarnation};
+use super::kinds::{HostRef, RemoteStart};
 use super::paths::CoordPaths;
-use super::state::Task;
+
+pub use super::kinds::Incarnation as HostIncarnation;
 
 /// The host protocol version both sides must speak.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 /// Seconds one host verb may take.
 pub const EXEC_SECS: u64 = 30;
 /// The largest blob chunk a host returns.
 pub const MAX_CHUNK: u64 = 4 * 1024 * 1024;
 /// The largest reply of a host verb other than `blob`.
 pub const MAX_REPLY: usize = 1024 * 1024;
+/// The largest request body, such as a brief.
+pub const MAX_BODY: usize = 1024 * 1024;
+/// The largest request header line.
+pub const MAX_HEADER: usize = 16 * 1024;
+/// How far a request's timestamp may be from the host's clock.
+pub const MAX_SKEW_MS: u64 = 300_000;
+/// The bytes of a pairing key.
+pub const KEY_LEN: usize = 32;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// `<data-dir>/coord/machines.json` on the origin: the machines it may place on.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Machines {
     pub machines: BTreeMap<String, Enrolled>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrolled {
-    /// The Herdr core id the machine must report.
+    /// The Herdr core id the machine must report; every operation is addressed by it.
     pub core_id: String,
     /// The delegate host's `kit-coord` argv on that machine.
     pub cli: Vec<String>,
@@ -75,17 +97,22 @@ impl Machines {
     pub fn load(paths: &CoordPaths) -> Result<Self> {
         let machines: Self = read_strict(&Self::path(paths))?;
         for (name, m) in &machines.machines {
-            ensure!(
-                !name.is_empty() && !name.contains('/'),
-                "invalid machine name: {name}"
-            );
+            ensure!(valid_component(name), "invalid machine name: {name}");
             ensure!(
                 m.cli.first().is_some_and(|p| Path::new(p).is_absolute()),
                 "machine {name}: cli must start with an absolute program path"
             );
-            ensure!(!m.core_id.is_empty(), "machine {name}: core_id is empty");
+            ensure!(valid_component(&m.core_id), "machine {name}: invalid core_id");
         }
         Ok(machines)
+    }
+    pub fn save(&self, paths: &CoordPaths) -> Result<()> {
+        paths.ensure()?;
+        write_atomic(
+            &Self::path(paths),
+            &serde_json::to_vec_pretty(self)?,
+            SymlinkMessage::WithPath,
+        )
     }
 }
 impl Delegation {
@@ -113,35 +140,201 @@ pub fn valid_component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// A process on a delegate host: its local terminal, pid, terminal creation
-/// time, process start time and host boot. Equal values prove it is the same
-/// process; created_ms and labels alone survive a host reboot and do not.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostIncarnation {
-    pub terminal: String,
-    pub pid: u32,
-    pub created_ms: u64,
-    pub starttime: u64,
-    pub boot_id: String,
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-impl HostIncarnation {
-    /// Whether this is the agent the origin journaled for `task` on `machine`.
-    pub fn is_of(&self, task: &Task, machine: &str) -> bool {
-        task.terminal.as_deref() == Some(format!("{machine}/{}", self.terminal).as_str())
-            && task.pid == Some(self.pid)
-            && task.created_ms == Some(self.created_ms)
-            && task.remote.as_ref().is_some_and(|r| {
-                r.incarnation
-                    == Incarnation {
-                        starttime: self.starttime,
-                        boot_id: self.boot_id.clone(),
-                    }
-            })
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// A pairing key. It never appears in argv, env, the journal, logs, errors
+/// or replies; at most its fingerprint does.
+#[derive(Clone)]
+pub struct Key([u8; KEY_LEN]);
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Key({})", self.fingerprint())
+    }
+}
+impl Key {
+    pub fn generate() -> Result<Self> {
+        let mut bytes = [0; KEY_LEN];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        Ok(Self(bytes))
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.try_into().ok()?))
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    /// The first 8 hex digits of SHA-256(key).
+    pub fn fingerprint(&self) -> String {
+        sha256_hex(&self.0)[..8].to_owned()
+    }
+    fn mac(&self, domain: &[u8], bytes: &[u8]) -> HmacSha256 {
+        let mut mac = HmacSha256::new_from_slice(&self.0).expect("any key length");
+        mac.update(domain);
+        mac.update(bytes);
+        mac
+    }
+    pub fn sign(&self, domain: &[u8], bytes: &[u8]) -> String {
+        hex(&self.mac(domain, bytes).finalize().into_bytes())
+    }
+    /// Constant-time check of a hex MAC.
+    pub fn verify(&self, domain: &[u8], bytes: &[u8], mac: &str) -> bool {
+        unhex(mac).is_some_and(|tag| self.mac(domain, bytes).verify_slice(&tag).is_ok())
     }
 }
 
-/// The machine of a federated address `machine/local`.
-pub fn machine_of(address: &str) -> Option<&str> {
+/// The origin's key for `machine`.
+pub fn origin_key_path(paths: &CoordPaths, machine: &str) -> PathBuf {
+    paths.dir.join("remote-keys").join(format!("{machine}.key"))
+}
+/// A host's key for the origin `origin`.
+pub fn host_key_path(paths: &CoordPaths, origin: &str) -> PathBuf {
+    paths.dir.join("origin-keys").join(format!("{origin}.key"))
+}
+fn insecure(path: &Path, why: &str) -> anyhow::Error {
+    error::refused(
+        "remote_key_insecure",
+        format!("{}: {why}; fix or remove it by hand", path.display()),
+    )
+}
+/// A private key directory: owned by us, mode 0700, never a link. A wrong
+/// mode or owner is refused, never tightened.
+fn key_dir(dir: &Path, create: bool) -> Result<bool> {
+    no_links(dir, SymlinkMessage::WithPath)?;
+    match fs::symlink_metadata(dir) {
+        Ok(m) => {
+            if !m.is_dir() {
+                return Err(insecure(dir, "not a directory"));
+            }
+            if m.mode() & 0o777 != 0o700 || m.uid() != rustix::process::geteuid().as_raw() {
+                return Err(insecure(dir, "must be ours with mode 0700"));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+/// The key at `path`; `None` when it does not exist.
+pub fn load_key(path: &Path) -> Result<Option<Key>> {
+    let dir = path.parent().context("key path has no directory")?;
+    if !key_dir(dir, false)? {
+        return Ok(None);
+    }
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(insecure(path, "not a regular file"));
+    }
+    if m.mode() & 0o777 != 0o600 || m.uid() != rustix::process::geteuid().as_raw() {
+        return Err(insecure(path, "must be ours with mode 0600"));
+    }
+    let bytes = fs::read(path)?;
+    Key::from_bytes(&bytes)
+        .map(Some)
+        .ok_or_else(|| insecure(path, "not a key"))
+}
+/// Store a new key; an existing file is refused, never replaced.
+pub fn store_new_key(path: &Path, key: &Key) -> Result<()> {
+    let dir = path.parent().context("key path has no directory")?;
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    key_dir(dir, true)?;
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(error::refused(
+                "remote_key_exists",
+                format!("{} already exists and is never replaced", path.display()),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    file.write_all(key.bytes())?;
+    file.sync_all()?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// The signed header of one request; its MAC covers exactly these fields
+/// serialized in this order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    pub v: u64,
+    pub origin: String,
+    pub dest: String,
+    pub verb: String,
+    pub args: BTreeMap<String, String>,
+    pub ts_ms: u64,
+    pub nonce: String,
+    pub body_len: u64,
+    pub body_sha256: String,
+}
+const REQUEST: &[u8] = b"kit-coord request\0";
+const REPLY: &[u8] = b"kit-coord reply\0";
+impl Header {
+    fn canonical(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("serializable header")
+    }
+    /// The request line: the header with its MAC, then a newline.
+    pub fn line(&self, key: &Key) -> Vec<u8> {
+        let mut value = serde_json::to_value(self).expect("serializable header");
+        value["mac"] = json!(key.sign(REQUEST, &self.canonical()));
+        let mut line = serde_json::to_vec(&value).expect("serializable header");
+        line.push(b'\n');
+        line
+    }
+    /// A request line as sent: the header and its MAC. Anything malformed is `None`.
+    pub fn parse(line: &[u8]) -> Option<(Header, String)> {
+        let mut value: serde_json::Map<String, Value> = serde_json::from_slice(line).ok()?;
+        let mac = value.remove("mac")?.as_str()?.to_owned();
+        let header: Header = serde_json::from_value(Value::Object(value)).ok()?;
+        Some((header, mac))
+    }
+    pub fn authentic(&self, key: &Key, mac: &str) -> bool {
+        key.verify(REQUEST, &self.canonical(), mac)
+    }
+}
+/// A reply signed with the pairing key: the payload is the exact JSON text the MAC covers.
+pub fn sign_reply(key: &Key, payload: &Value) -> Value {
+    let text = serde_json::to_string(payload).expect("serializable reply");
+    let mac = key.sign(REPLY, text.as_bytes());
+    json!({ "v": PROTOCOL, "payload": text, "mac": mac })
+}
+
+/// A remote terminal's operation address: the pinned core id and its local address.
+pub fn qualified(core_id: &str, local: &str) -> String {
+    format!("{core_id}/{local}")
+}
+/// The machine or core qualifier of a federated address, `None` for a local one.
+pub fn qualifier_of(address: &str) -> Option<&str> {
     address.split_once('/').map(|(m, _)| m)
 }
 /// The machine-local part of a federated address.
@@ -170,15 +363,19 @@ pub fn refusal(e: &anyhow::Error) -> Option<&str> {
 const PASSED_ON: &[&str] = &[
     "remote_from_terminal",
     "remote_not_enrolled",
+    "remote_unauthenticated",
+    "remote_wrong_destination",
     "remote_os_unsupported",
     "remote_role_not_allowed",
     "remote_harness_unsupported",
     "remote_cwd_not_allowed",
+    "remote_program_unpinned",
     "harness_unavailable",
     "task_exists",
+    "task_sealed",
+    "launch_ambiguous",
     "not_prepared",
     "not_bound",
-    "binding_conflict",
     "terminal_mismatch",
     "incarnation_mismatch",
     "outbox_not_empty",
@@ -197,6 +394,22 @@ pub fn passed_on(e: anyhow::Error) -> anyhow::Error {
         .unwrap_or("remote_refused");
     error::refused(code, format!("host refused ({}): {}", r.code, r.message))
 }
+/// Whether `e` says the host certainly did not act: it refused, or the
+/// request never reached a connected, pinned core. Anything else may have
+/// reached it.
+pub fn definite(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<HostRefusal>().is_some()
+        || e.downcast_ref::<NotSent>().is_some()
+}
+/// The request was never handed to the transport.
+#[derive(Debug)]
+pub struct NotSent(pub String);
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NotSent {}
 
 /// What the origin knows about the machines added to its core.
 #[derive(Clone, Debug, Default)]
@@ -220,8 +433,7 @@ impl Reach {
         match self.machines.get(machine) {
             Some(m) if m.state == "connected" && m.id.as_deref() == Some(core_id) => "connected",
             Some(m) if m.state == "connected" => "identity_mismatch",
-            Some(_) => "unreachable",
-            None => "unreachable",
+            _ => "unreachable",
         }
     }
 }
@@ -233,6 +445,7 @@ pub struct Host {
     pub core_id: String,
     pub origin: String,
     cli: Vec<String>,
+    key: Arc<Key>,
     exec: Arc<dyn Exec>,
 }
 impl std::fmt::Debug for Host {
@@ -243,12 +456,21 @@ impl std::fmt::Debug for Host {
             .finish()
     }
 }
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 impl Host {
     pub fn host_ref(&self) -> HostRef {
         HostRef {
             machine: self.machine.clone(),
             core_id: self.core_id.clone(),
         }
+    }
+    /// The operation address of a terminal on this host.
+    pub fn address(&self, local: &str) -> String {
+        qualified(&self.core_id, local)
     }
     /// The enrolled, connected machine reporting its pinned core id. An
     /// unknown state is refused, never treated as local or as gone.
@@ -268,6 +490,18 @@ impl Host {
         })?;
         Self::pinned(ctx, machine, enrolled, &reach)
     }
+    /// The pinned host of a remote task: its machine must still be pinned to
+    /// the core the task ran on.
+    pub fn of_task(ctx: &Ctx, host: &HostRef) -> Result<Host> {
+        let pinned = Self::pin(ctx, &host.machine)?;
+        if pinned.core_id != host.core_id {
+            return Err(error::refused(
+                "remote_identity_mismatch",
+                format!("{} is now pinned to another core", host.machine),
+            ));
+        }
+        Ok(pinned)
+    }
     /// [`Host::pin`] against machine states already read.
     pub fn pinned(ctx: &Ctx, machine: &str, enrolled: &Enrolled, reach: &Reach) -> Result<Host> {
         match reach.state(machine, &enrolled.core_id) {
@@ -285,6 +519,12 @@ impl Host {
                 ));
             }
         }
+        let key = load_key(&origin_key_path(&ctx.paths, machine))?.ok_or_else(|| {
+            error::refused(
+                "remote_not_enrolled",
+                format!("machine {machine} has no pairing key; enroll it"),
+            )
+        })?;
         let origin = ctx.hc.core().map_err(|e| {
             error::not_ready(
                 "hc_unavailable",
@@ -296,81 +536,147 @@ impl Host {
             core_id: enrolled.core_id.clone(),
             origin: origin.id,
             cli: enrolled.cli.clone(),
+            key: Arc::new(key),
             exec: ctx.hc.executor(),
         })
     }
-    /// Run `kit-coord remote <verb>` there and return its reply. Anything but a
-    /// complete reply from the pinned core is an error; a host refusal is a
-    /// [`HostRefusal`].
-    pub fn call(&self, verb: &str, args: &[String], input: Option<&[u8]>) -> Result<Value> {
-        let mut argv = self.cli.clone();
-        argv.extend(
-            ["remote", verb, "--origin", &self.origin, "--json"]
+    /// Run `verb` on the host with `args` and an optional body, and return the
+    /// verified reply. The request is addressed by the pinned core id and
+    /// signed; anything but a reply signed by the same key for this very
+    /// request and destination is an error. A host refusal is a [`HostRefusal`].
+    pub fn call(&self, verb: &str, args: &[(&str, String)], body: Option<&[u8]>) -> Result<Value> {
+        let body = body.unwrap_or_default();
+        ensure!(body.len() <= MAX_BODY, "request body exceeds 1 MiB");
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|e| NotSent(format!("no randomness: {e}")))?;
+        let header = Header {
+            v: PROTOCOL,
+            origin: self.origin.clone(),
+            dest: self.core_id.clone(),
+            verb: verb.to_owned(),
+            args: args
                 .iter()
-                .map(|s| (*s).to_owned()),
-        );
-        argv.extend(args.iter().cloned());
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+            ts_ms: wall_ms(),
+            nonce: hex(&nonce),
+            body_len: body.len() as u64,
+            body_sha256: sha256_hex(body),
+        };
+        let mut input = header.line(&self.key);
+        input.extend_from_slice(body);
+        let mut argv = self.cli.clone();
+        argv.extend(["remote".to_owned(), "serve".to_owned()]);
         let reply = self
             .exec
-            .exec(&self.machine, &argv, input, EXEC_SECS)
+            .exec(&self.core_id, &argv, Some(&input), EXEC_SECS)
             .map_err(|e| match error_kind(&e) {
                 Some("unavailable" | "machine_unknown") => error::refused(
                     "remote_unreachable",
-                    format!("machine {} is unavailable: {e:#}", self.machine),
+                    format!("{} ({}) is unavailable: {e:#}", self.machine, self.core_id),
                 ),
                 _ => e,
             })?;
         if reply.timed_out {
-            return Err(error::refused(
-                "remote_unreachable",
-                format!("remote {verb} timed out on {}", self.machine),
-            ));
+            anyhow::bail!("remote {verb} timed out on {}", self.machine);
         }
         ensure!(
             !reply.truncated,
             "remote {verb} reply from {} was truncated",
             self.machine
         );
-        let value: Value = serde_json::from_slice(&reply.stdout).with_context(|| {
+        let outer: Value = serde_json::from_slice(&reply.stdout).with_context(|| {
             format!(
                 "invalid remote {verb} reply from {} (exit {:?}): {}",
                 self.machine,
                 reply.code,
-                String::from_utf8_lossy(&reply.stderr)
+                String::from_utf8_lossy(&reply.stderr).trim()
             )
         })?;
-        if let Some(err) = value.get("error") {
+        let (Some(payload), Some(mac)) = (outer["payload"].as_str(), outer["mac"].as_str()) else {
+            // Only the authentication gate answers unsigned; it never acted.
+            let code = outer.pointer("/error/code").and_then(Value::as_str);
+            return match code {
+                Some(
+                    code @ ("remote_unauthenticated"
+                    | "remote_wrong_destination"
+                    | "remote_from_terminal"
+                    | "remote_os_unsupported"),
+                ) => Err(HostRefusal {
+                    code: code.to_owned(),
+                    message: format!("{} refused the request", self.machine),
+                }
+                .into()),
+                _ => Err(anyhow::anyhow!(
+                    "unauthenticated remote {verb} reply from {}",
+                    self.machine
+                )),
+            };
+        };
+        if !self.key.verify(REPLY, payload.as_bytes(), mac) {
+            anyhow::bail!("remote {verb} reply from {} is not signed by its key", self.machine);
+        }
+        let value: Value = serde_json::from_str(payload)?;
+        if value["dest"].as_str() != Some(self.core_id.as_str())
+            || value["nonce"].as_str() != Some(header.nonce.as_str())
+            || value["verb"].as_str() != Some(verb)
+        {
+            return Err(error::refused(
+                "remote_identity_mismatch",
+                format!("{} answered another request or from another core", self.machine),
+            ));
+        }
+        if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
             return Err(HostRefusal {
                 code: err["code"].as_str().unwrap_or("operation_failed").to_owned(),
                 message: err["message"].as_str().unwrap_or_default().to_owned(),
             }
             .into());
         }
-        if value.pointer("/core/id").and_then(Value::as_str) != Some(self.core_id.as_str()) {
-            return Err(error::refused(
-                "remote_identity_mismatch",
-                format!("{} replied from another core", self.machine),
-            ));
-        }
-        Ok(value)
+        Ok(value["ok"].clone())
     }
     /// A typed reply.
     pub fn call_as<T: DeserializeOwned>(
         &self,
         verb: &str,
-        args: &[String],
-        input: Option<&[u8]>,
+        args: &[(&str, String)],
+        body: Option<&[u8]>,
     ) -> Result<T> {
-        serde_json::from_value(self.call(verb, args, input)?)
+        serde_json::from_value(self.call(verb, args, body)?)
             .with_context(|| format!("unexpected remote {verb} reply from {}", self.machine))
     }
     /// The state of the task's bound agent on the host.
     pub fn verify(&self, task: &str) -> Result<Verified> {
         self.call_as("verify", &task_arg(task), None)
     }
+    /// `hello`, refusing a host that speaks another protocol. A host that
+    /// cannot authenticate this origin has not enrolled it.
+    pub fn hello(&self) -> Result<Hello> {
+        let value = self.call("hello", &[], None).map_err(|e| {
+            if refusal(&e) == Some("remote_unauthenticated") {
+                error::refused(
+                    "remote_not_enrolled",
+                    format!("{} does not accept this coordinator's key", self.machine),
+                )
+            } else {
+                e
+            }
+        })?;
+        if value["protocol"].as_u64() != Some(PROTOCOL) {
+            return Err(error::refused(
+                "remote_version_unsupported",
+                format!(
+                    "{} speaks protocol {} (revision {}); this coordinator speaks {PROTOCOL}",
+                    self.machine, value["protocol"], value["revision"]
+                ),
+            ));
+        }
+        serde_json::from_value(value)
+            .with_context(|| format!("unexpected hello reply from {}", self.machine))
+    }
 }
-pub fn task_arg(task: &str) -> Vec<String> {
-    vec!["--task".into(), task.into()]
+pub fn task_arg(task: &str) -> Vec<(&'static str, String)> {
+    vec![("task", task.to_owned())]
 }
 
 /// The host's `verify` reply.
@@ -378,15 +684,14 @@ pub fn task_arg(task: &str) -> Vec<String> {
 pub struct Verified {
     pub state: String,
     pub incarnation_now: Option<HostIncarnation>,
+    /// The bound terminal as the host's own hc reports it.
+    #[serde(default)]
+    pub term: Option<Term>,
 }
 impl Verified {
-    /// Whether the agent the origin journaled for `task` is the bound, live one.
-    pub fn bound_to(&self, task: &Task, machine: &str) -> bool {
-        self.state == "bound"
-            && self
-                .incarnation_now
-                .as_ref()
-                .is_some_and(|i| i.is_of(task, machine))
+    /// Whether the agent the origin bound for a task is the live one.
+    pub fn bound_to(&self, binding: &RemoteStart) -> bool {
+        self.state == "bound" && self.incarnation_now.as_ref() == Some(&binding.incarnation)
     }
 }
 
@@ -407,34 +712,111 @@ pub struct HelloRole {
     pub program_ok: bool,
     pub usage: Value,
 }
-impl Host {
-    /// `hello`, refusing a host that speaks another protocol.
-    pub fn hello(&self) -> Result<Hello> {
-        let value = self.call("hello", &[], None)?;
-        if value["protocol"].as_u64() != Some(PROTOCOL) {
+
+/// `kit-coord machines enroll`: pair this coordinator with a machine whose
+/// host operator already added this origin to its `delegate.json`. The key
+/// is generated here, handed to the host over the machine link addressed by
+/// its core id, and never replaced on either side.
+pub fn enroll(ctx: &Ctx, machine: &str, cli: &Path, data_dir: &Path) -> Result<Value> {
+    if !valid_component(machine) {
+        return Err(error::refused("invalid_request", "invalid machine name"));
+    }
+    if !cli.is_absolute() || !data_dir.is_absolute() {
+        return Err(error::refused(
+            "invalid_request",
+            "--cli and --data-dir must be absolute paths on the host",
+        ));
+    }
+    let mut machines = Machines::load(&ctx.paths)?;
+    if machines.machines.contains_key(machine) {
+        return Err(error::refused(
+            "remote_key_exists",
+            format!("{machine} is already enrolled; unenroll it first"),
+        ));
+    }
+    let reach = Reach::read(ctx).map_err(|e| {
+        error::refused("remote_unreachable", format!("cannot list Herdr machines: {e:#}"))
+    })?;
+    let info = reach
+        .machines
+        .get(machine)
+        .filter(|m| m.state == "connected")
+        .ok_or_else(|| {
+            error::refused(
+                "remote_unreachable",
+                format!("machine {machine} is not connected"),
+            )
+        })?;
+    let core_id = info
+        .id
+        .clone()
+        .filter(|id| valid_component(id))
+        .ok_or_else(|| error::refused("remote_unreachable", "machine reports no core id"))?;
+    let origin = ctx.hc.core()?.id;
+    let path = origin_key_path(&ctx.paths, machine);
+    ctx.paths.ensure()?;
+    let key = Key::generate()?;
+    store_new_key(&path, &key)?;
+    let argv = vec![
+        cli.to_string_lossy().into_owned(),
+        "--data-dir".into(),
+        data_dir.to_string_lossy().into_owned(),
+        "remote".into(),
+        "accept-origin".into(),
+        "--origin".into(),
+        origin.clone(),
+    ];
+    let reply = ctx
+        .hc
+        .executor()
+        .exec(&core_id, &argv, Some(key.bytes()), EXEC_SECS);
+    let accepted = reply.and_then(|r| {
+        ensure!(!r.timed_out && !r.truncated, "accept-origin did not complete");
+        let v: Value = serde_json::from_slice(&r.stdout).context("invalid accept-origin reply")?;
+        Ok(v)
+    });
+    let value = match accepted {
+        Ok(v) => v,
+        Err(e) => {
             return Err(error::refused(
-                "remote_version_unsupported",
+                "remote_enroll_unconfirmed",
                 format!(
-                    "{} speaks protocol {} (revision {}); this coordinator speaks {PROTOCOL}",
-                    self.machine, value["protocol"], value["revision"]
+                    "the host may or may not hold the key (fingerprint {}): {e:#}; check its origin-keys before retrying",
+                    key.fingerprint()
                 ),
             ));
         }
-        serde_json::from_value(value)
-            .with_context(|| format!("unexpected hello reply from {}", self.machine))
+    };
+    if let Some(err) = value.get("error") {
+        // The host refused and stored nothing: this key is useless.
+        let _ = fs::remove_file(&path);
+        return Err(error::refused(
+            "remote_enroll_refused",
+            format!(
+                "{machine} refused: {}",
+                err["message"].as_str().unwrap_or("unknown reason")
+            ),
+        ));
     }
-}
-
-/// A host incarnation journaled by the origin for the agent of `task`.
-pub fn journaled(task: &Task) -> Option<HostIncarnation> {
-    let remote = task.remote.as_ref()?;
-    Some(HostIncarnation {
-        terminal: local_of(task.terminal.as_deref()?).to_owned(),
-        pid: task.pid?,
-        created_ms: task.created_ms?,
-        starttime: remote.incarnation.starttime,
-        boot_id: remote.incarnation.boot_id.clone(),
-    })
+    if value["fingerprint"].as_str() != Some(key.fingerprint().as_str()) {
+        return Err(error::refused(
+            "remote_enroll_unconfirmed",
+            "the host reported another key fingerprint",
+        ));
+    }
+    machines.machines.insert(
+        machine.to_owned(),
+        Enrolled {
+            core_id: core_id.clone(),
+            cli: argv[..3].to_vec(),
+        },
+    );
+    machines.save(&ctx.paths)?;
+    Ok(json!({
+        "machine": machine,
+        "core_id": core_id,
+        "fingerprint": key.fingerprint(),
+    }))
 }
 
 #[cfg(test)]
@@ -466,5 +848,57 @@ mod tests {
         )
         .unwrap();
         assert!(Delegation::load(&paths).is_err());
+    }
+
+    #[test]
+    fn keys_refuse_loose_modes_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys").join("m.key");
+        assert!(load_key(&path).unwrap().is_none());
+        let key = Key::generate().unwrap();
+        store_new_key(&path, &key).unwrap();
+        assert_eq!(load_key(&path).unwrap().unwrap().fingerprint(), key.fingerprint());
+        assert_eq!(
+            error::exit_of(&store_new_key(&path, &key).unwrap_err()).0,
+            "remote_key_exists"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            error::exit_of(&load_key(&path).unwrap_err()).0,
+            "remote_key_insecure"
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            error::exit_of(&load_key(&path).unwrap_err()).0,
+            "remote_key_insecure"
+        );
+        assert!(format!("{key:?}").len() < 20);
+    }
+
+    #[test]
+    fn headers_sign_and_verify_exactly() {
+        let key = Key::generate().unwrap();
+        let header = Header {
+            v: PROTOCOL,
+            origin: "a".into(),
+            dest: "b".into(),
+            verb: "hello".into(),
+            args: BTreeMap::from([("task".into(), "x".into())]),
+            ts_ms: 1,
+            nonce: "00".into(),
+            body_len: 0,
+            body_sha256: sha256_hex(b""),
+        };
+        let line = header.line(&key);
+        let (parsed, mac) = Header::parse(line.trim_ascii_end()).unwrap();
+        assert_eq!(parsed, header);
+        assert!(parsed.authentic(&key, &mac));
+        assert!(!parsed.authentic(&Key::generate().unwrap(), &mac));
+        let mut forged = parsed.clone();
+        forged.dest = "c".into();
+        assert!(!forged.authentic(&key, &mac));
+        assert!(Header::parse(br#"{"v":2,"mac":"00","extra":1}"#).is_none());
     }
 }

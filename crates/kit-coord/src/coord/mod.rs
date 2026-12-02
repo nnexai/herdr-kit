@@ -25,6 +25,7 @@ pub mod reconcile;
 pub mod release;
 pub mod remote;
 pub mod remote_place;
+pub mod remote_worker;
 #[cfg(test)]
 mod remote_tests;
 pub mod role;
@@ -188,20 +189,24 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
         let terminal = std::env::var("HC_TERMINAL_ID")
             .ok()
             .filter(|s| !s.is_empty());
-        let mut input = || -> Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            std::io::stdin().take(1_048_577).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        return Ok(
-            match host::serve(&ctx, terminal.as_deref(), remote, &mut input) {
-                Ok(value) => Output::Json(value),
-                Err(e) => {
-                    let (code, exit) = error::exit_of(&e);
-                    Output::Exit(kit_core::error::json(&e, code), exit)
+        let limit = (remote::MAX_HEADER + remote::MAX_BODY + 2) as u64;
+        let mut input = Vec::new();
+        std::io::stdin().take(limit).read_to_end(&mut input)?;
+        return Ok(match &remote.verb {
+            cli::RemoteVerb::Serve => {
+                let answer = host::serve(&ctx, terminal.as_deref(), &input);
+                Output::Exit(answer.reply, answer.exit)
+            }
+            cli::RemoteVerb::AcceptOrigin { origin } => {
+                match host::accept_origin(&ctx, terminal.as_deref(), origin, &input) {
+                    Ok(value) => Output::Json(value),
+                    Err(e) => {
+                        let (code, exit) = error::exit_of(&e);
+                        Output::Exit(kit_core::error::json(&e, code), exit)
+                    }
                 }
-            },
-        );
+            }
+        });
     }
     let read_only = matches!(
         &cmd,
@@ -270,6 +275,7 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
             | C::Rate { .. }
             | C::Config { .. }
             | C::Say { .. }
+            | C::Machines { .. }
             | C::Artifacts {
                 command:
                     ArtifactsCommand::Open { .. }
@@ -337,12 +343,14 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
                 task,
                 reason,
                 outcome,
+                discard_unread,
             } => place::task_close(
                 &ctx,
                 &caller,
                 &TaskId::parse(&task)?,
                 &reason,
                 outcome.map(Into::into),
+                discard_unread,
             )?,
         },
         C::Report {
@@ -558,6 +566,9 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
         } => place::config_set(&ctx, &caller, &key, &value)?,
         C::Stats { since, .. } => place::stats(&ctx, since.as_deref())?,
         C::Remote(_) => unreachable!("served before caller resolution"),
+        C::Machines {
+            command: cli::MachinesCommand::Enroll { name, cli, data_dir },
+        } => remote::enroll(&ctx, &name, &cli, &data_dir)?,
     };
     Ok(Output::Json(value))
 }

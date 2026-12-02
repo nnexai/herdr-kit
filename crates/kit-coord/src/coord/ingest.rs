@@ -1,21 +1,63 @@
 //! Ingesting a remote delegate's reports from its host outbox into the
 //! journal, exactly once: an entry is journaled with its host sequence, which
 //! the fold keeps as `remote_seq`, and only then acknowledged on the host.
+//!
+//! An entry is validated against the task's immutable binding, so reports
+//! filed before the agent was lost or replaced still arrive. A problem that
+//! can never go away (shape, kind, incarnation, size) becomes one durable
+//! `task.remote_rejected`, so it never blocks the entries after it; a
+//! transport failure acknowledges nothing and the entry stays for later.
+use std::fs::File;
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kit_core::paths::{SymlinkMessage, write_atomic};
+use fs2::FileExt;
+use kit_core::paths::{SymlinkMessage, no_links, write_atomic};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::artifacts::{self, Source};
+use super::artifacts::{self, Source, ensure_dir_private};
+use super::host::{MAX_FIELD, MAX_NOTE, MAX_SUMMARY, encoded_len};
 use super::ids::TaskId;
-use super::journal::Journal;
+use super::journal::{EntryTooLarge, Journal};
 use super::kinds::{Actor, AttachmentMode, AttachmentRef, Kind, Outcome, RemoteSeq};
 use super::paths::CoordPaths;
 use super::remote::{self, Host, HostIncarnation, MAX_CHUNK};
+use super::state::TaskState;
 
 const MAX_RESULT: u64 = 1024 * 1024;
+
+/// The origin's per-task drain lock: the watcher's drains and a closing
+/// command never ingest the same task at once.
+pub struct DrainLock(#[allow(dead_code)] File);
+pub fn drain_lock(paths: &CoordPaths, task: &TaskId, wait: Duration) -> Result<DrainLock> {
+    paths.ensure()?;
+    let dir = paths.dir.join("remote-drain");
+    ensure_dir_private(&dir)?;
+    let path = dir.join(format!("{}.lock", task.as_str()));
+    no_links(&path, SymlinkMessage::WithPath)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(DrainLock(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => {
+                return Err(super::error::not_ready(
+                    "task_busy",
+                    format!("{} is being drained: {e}", task.as_str()),
+                ));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct Drained {
@@ -65,8 +107,8 @@ struct Entry {
 }
 
 /// What an entry turned out to be once fetched. Only a structural problem
-/// (shape, kind, incarnation, size) rejects an entry; a failed result or
-/// attachment transfer keeps the report without it.
+/// rejects an entry; a failed result or attachment transfer keeps the report
+/// without it.
 enum Fetched {
     Valid {
         entry: Entry,
@@ -84,8 +126,8 @@ enum Fetched {
 }
 
 /// Fetch one blob in chunks and check its size and digest. `Ok(Err)` means
-/// the entry is invalid; `Err` means the host could not be read and the
-/// entry stays for a later drain.
+/// the blob is invalid; `Err` means the host could not be read and the entry
+/// stays for a later drain.
 fn fetch(
     host: &Host,
     task: &TaskId,
@@ -101,17 +143,13 @@ fn fetch(
     let mut hasher = Sha256::new();
     let mut offset = 0u64;
     loop {
-        let mut args = remote::task_arg(task.as_str());
-        args.extend([
-            "--seq".into(),
-            seq.to_string(),
-            "--item".into(),
-            item.into(),
-            "--offset".into(),
-            offset.to_string(),
-            "--len".into(),
-            MAX_CHUNK.to_string(),
-        ]);
+        let args = [
+            ("task", task.as_str().to_owned()),
+            ("seq", seq.to_string()),
+            ("item", item.to_owned()),
+            ("offset", offset.to_string()),
+            ("len", MAX_CHUNK.to_string()),
+        ];
         let blob: Blob = host.call_as("blob", &args, None)?;
         if blob.size != want.size || blob.sha256 != want.sha256 {
             return Ok(Err(format!("{item} changed on the host")));
@@ -132,11 +170,36 @@ fn fetch(
             return Ok(Err(format!("{item} ended early")));
         }
     }
-    let digest: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let digest = remote::hex(&hasher.finalize());
     if offset != want.size || digest != want.sha256 {
         return Ok(Err(format!("{item} size or digest does not match")));
     }
     Ok(Ok(()))
+}
+
+/// Why an entry's inline text can never be accepted, if it cannot.
+fn too_large(entry: &Entry) -> Option<String> {
+    let over = |what: &str, value: &str, cap: usize| {
+        (encoded_len(value) > cap).then(|| format!("its {what} exceeds {cap} encoded bytes"))
+    };
+    entry
+        .summary
+        .as_deref()
+        .and_then(|s| over("summary", s, MAX_SUMMARY))
+        .or_else(|| entry.text.as_deref().and_then(|s| over("note", s, MAX_NOTE)))
+        .or_else(|| {
+            entry.attachments.iter().find_map(|a| {
+                over("attachment label", &a.label, MAX_FIELD).or_else(|| {
+                    a.source
+                        .as_deref()
+                        .and_then(|s| over("attachment source", s, MAX_FIELD))
+                })
+            })
+        })
+        .or_else(|| {
+            (entry.attachments.len() > artifacts::MAX_ATTACHMENTS_PER_REPORT)
+                .then(|| "it has too many attachments".to_owned())
+        })
 }
 
 fn fetch_entry(
@@ -144,21 +207,25 @@ fn fetch_entry(
     paths: &CoordPaths,
     task: &TaskId,
     value: serde_json::Value,
-    expected: Option<&HostIncarnation>,
+    expected: &HostIncarnation,
 ) -> Result<Fetched> {
     let seq = value["seq"].as_u64().unwrap_or(0);
     let reject = |reason: String| Ok(Fetched::Rejected { seq, reason });
-    if value["kind"] == "oversized" {
-        return reject(format!(
-            "the entry's {} bytes exceed the drain reply limit",
-            value["size"].as_u64().unwrap_or(0)
-        ));
+    match value["kind"].as_str() {
+        Some("oversized") => {
+            return reject(format!(
+                "the entry's {} bytes exceed the drain reply limit",
+                value["size"].as_u64().unwrap_or(0)
+            ));
+        }
+        Some("corrupt") => return reject("the entry has no readable metadata".into()),
+        _ => {}
     }
     let entry: Entry = match serde_json::from_value(value) {
         Ok(entry) => entry,
         Err(e) => return reject(format!("invalid entry: {e}")),
     };
-    if expected != Some(&entry.incarnation) {
+    if entry.incarnation != *expected {
         return reject("reported by another process than the one started".into());
     }
     if !matches!(
@@ -166,6 +233,9 @@ fn fetch_entry(
         "done" | "blocked" | "question" | "progress" | "note"
     ) {
         return reject(format!("unknown kind {}", entry.kind));
+    }
+    if let Some(reason) = too_large(&entry) {
+        return reject(reason);
     }
     let (result, result_failed) = match &entry.result {
         Some(item) => {
@@ -214,7 +284,30 @@ fn fetch_entry(
     })
 }
 
-/// Journal one fetched entry unless its sequence was already ingested.
+/// Journal one host entry as rejected for good; it advances `remote_seq`.
+fn reject(j: &Journal, task: &TaskId, seq: u64, reason: String, now: u64) -> Result<()> {
+    let mut lock = j.lock()?;
+    let Some(t) = lock.state().tasks.get(task) else {
+        return Ok(());
+    };
+    if seq <= t.remote_seq {
+        return Ok(());
+    }
+    let ws = t.ws.clone();
+    lock.append(
+        &Actor::Watcher,
+        now,
+        vec![(
+            Some(ws),
+            Some(task.clone()),
+            Kind::TaskRemoteRejected { seq, reason },
+        )],
+    )?;
+    Ok(())
+}
+
+/// Journal one fetched entry unless its sequence was already ingested. A
+/// projection the journal can never hold is rejected durably instead.
 fn record(
     host: &Host,
     paths: &CoordPaths,
@@ -223,33 +316,8 @@ fn record(
     fetched: Fetched,
     now: u64,
 ) -> Result<()> {
-    let mut lock = j.lock()?;
-    let Some(t) = lock.state().tasks.get(task) else {
-        return Ok(());
-    };
-    let (ws, next_index, ingested) = (t.ws.clone(), t.attachments.len() + 1, t.remote_seq);
     let (entry, result, files, result_failed, failed) = match fetched {
-        Fetched::Rejected { seq, reason } => {
-            if seq > ingested {
-                lock.append(
-                    &Actor::Watcher,
-                    now,
-                    vec![(
-                        Some(ws),
-                        Some(task.clone()),
-                        Kind::ReconcileFinding {
-                            code: "remote_report_rejected".into(),
-                            summary: format!(
-                                "Rejected outbox entry {seq} of {} from {}: {reason}",
-                                task.as_str(),
-                                host.machine
-                            ),
-                        },
-                    )],
-                )?;
-            }
-            return Ok(());
-        }
+        Fetched::Rejected { seq, reason } => return reject(j, task, seq, reason, now),
         Fetched::Valid {
             entry,
             result,
@@ -258,8 +326,18 @@ fn record(
             failed,
         } => (entry, result, files, result_failed, failed),
     };
-    if entry.seq <= ingested {
+    let mut lock = j.lock()?;
+    let Some(t) = lock.state().tasks.get(task) else {
         return Ok(());
+    };
+    if entry.seq <= t.remote_seq {
+        return Ok(());
+    }
+    let closed = t.state == TaskState::Closed;
+    let (ws, next_index) = (t.ws.clone(), t.attachments.len() + 1);
+    if closed {
+        drop(lock);
+        return reject(j, task, entry.seq, "the task was closed".into(), now);
     }
     let remote = Some(RemoteSeq {
         machine: host.machine.clone(),
@@ -370,11 +448,24 @@ fn record(
             remote,
         },
     };
-    lock.append(
+    match lock.append(
         &Actor::Task(task.clone()),
         now,
         vec![(Some(ws), Some(task.clone()), kind)],
-    )?;
+    ) {
+        Ok(_) => {}
+        Err(e) if e.downcast_ref::<EntryTooLarge>().is_some() => {
+            drop(lock);
+            return reject(
+                j,
+                task,
+                entry.seq,
+                "the report does not fit one journal entry".into(),
+                now,
+            );
+        }
+        Err(e) => return Err(e),
+    }
     // The report is journaled first: a crash here loses only the warnings.
     if !findings.is_empty() {
         lock.append(&Actor::Watcher, now, findings)?;
@@ -382,25 +473,36 @@ fn record(
     Ok(())
 }
 
+/// Ingest everything the host still holds for `task`, taking the drain lock.
+pub fn drain(host: &Host, paths: &CoordPaths, task: &TaskId, now: &dyn Fn() -> u64) -> Result<usize> {
+    let lock = drain_lock(paths, task, Duration::from_millis(200))?;
+    drain_locked(host, paths, task, now, &lock)
+}
+
 /// Ingest everything the host still holds for `task`, acknowledging each
 /// batch only after it is journaled. Entries the journal already has (a crash
 /// came between the append and the ack) are skipped and acknowledged.
 /// Returns the number of entries the host listed.
-pub fn drain(
+pub fn drain_locked(
     host: &Host,
     paths: &CoordPaths,
     task: &TaskId,
     now: &dyn Fn() -> u64,
+    _lock: &DrainLock,
 ) -> Result<usize> {
     let j = Journal::with_context(paths, super::new_op()?, None)?;
     let mut seen = 0;
     loop {
         let state = j.read_state()?;
         let t = state.tasks.get(task).context("unknown task")?;
+        let Some(binding) = t.remote_binding.clone() else {
+            return Ok(seen);
+        };
+        if binding.core_id != host.core_id {
+            return Ok(seen);
+        }
         let ingested = t.remote_seq;
-        let expected = remote::journaled(t);
-        let mut args = remote::task_arg(task.as_str());
-        args.extend(["--after".into(), "0".into()]);
+        let args = [("task", task.as_str().to_owned()), ("after", "0".to_owned())];
         let drained: Drained = host.call_as("drain", &args, None)?;
         if drained.entries.is_empty() {
             anyhow::ensure!(!drained.more, "host listed no entries but more to come");
@@ -415,11 +517,10 @@ pub fn drain(
             if seq <= ingested || !handled.insert(seq) {
                 continue;
             }
-            let fetched = fetch_entry(host, paths, task, value, expected.as_ref())?;
+            let fetched = fetch_entry(host, paths, task, value, &binding.incarnation)?;
             record(host, paths, &j, task, fetched, now())?;
         }
-        let mut args = remote::task_arg(task.as_str());
-        args.extend(["--upto".into(), upto.to_string()]);
+        let args = [("task", task.as_str().to_owned()), ("upto", upto.to_string())];
         host.call("ack", &args, None)?;
         if !drained.more {
             return Ok(seen);

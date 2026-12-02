@@ -211,6 +211,7 @@ fn blocked_item_closes_on_clear_answer_send_close_or_later_report() {
         Kind::TaskClosed {
             reason: "resolved".into(),
             outcome: None,
+            remote: None,
         },
     ] {
         let (_dir, j, id, _) = fixture();

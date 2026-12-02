@@ -308,18 +308,19 @@ fn federated_and_ambiguous_spaces_are_not_launched() {
 }
 
 #[test]
-fn remote_verbs_answer_with_exactly_one_json_object_on_stdout() {
+fn remote_serve_answers_with_exactly_one_json_object_on_stdout() {
     let h = Harness::new();
-    let args = ["remote", "hello", "--origin", "core-a", "--json"];
+    let args = ["remote", "serve"];
     let inside = h.command(&args).env("HC_TERMINAL_ID", "t1").output().unwrap();
     assert_eq!(inside.status.code(), Some(3));
     let reply: Value = serde_json::from_slice(&inside.stdout).unwrap();
     assert_eq!(reply["error"]["code"], "remote_from_terminal");
     assert!(inside.stderr.is_empty());
-    let unenrolled = h.run(&args);
-    assert_eq!(unenrolled.status.code(), Some(3));
-    let reply: Value = serde_json::from_slice(&unenrolled.stdout).unwrap();
-    assert_eq!(reply["error"]["code"], "remote_not_enrolled");
+    // An unsigned request is refused by the authentication gate alone.
+    let unsigned = h.run(&args);
+    assert_eq!(unsigned.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&unsigned.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "remote_unauthenticated");
     assert!(h.calls("hc").is_empty());
     assert!(h.journal().is_empty());
 }

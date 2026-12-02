@@ -1,7 +1,8 @@
 //! Placing a task into an existing Space of an enrolled remote machine,
-//! handing a follow-up to its running agent, and messaging it. Every refusal
-//! happens before the journal changes, and nothing falls back to local.
-use std::path::{Path, PathBuf};
+//! recovering a launch whose reply was lost, messaging its agent and closing
+//! it. Every refusal happens before the journal changes, nothing falls back
+//! to local, and every mutation is addressed to the pinned core.
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -9,19 +10,20 @@ use kit_core::usage::resolve::RoleUsageStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::adapter::{AppSnapshot, RunSpec, Term, error_kind};
+use super::adapter::{AppSnapshot, Term, error_kind};
 use super::caller::Caller;
+use super::host::Launched;
 use super::ids::{TaskId, WsId};
 use super::journal::Journal;
 use super::kinds::{
-    AttentionState, Kind, Rejected, RemoteStart, ResType, ResourceRef, SendVia, SessionRef,
-    TaskOutcome,
+    Actor, AttentionState, Checkout, Kind, Rejected, RemoteClose, RemotePlacement, RemoteStart,
+    ResType, ResourceRef, SendVia, SessionRef, TaskOutcome,
 };
-use super::launch::PostLaunchError;
+use super::paths::CoordPaths;
 use super::place::{self, Target, refuse};
-use super::remote::{self, Host, HostIncarnation, HelloRole, passed_on};
-use super::state::{State, Task, TaskState, WsState};
-use super::{Ctx, brief, cli};
+use super::remote::{self, HelloRole, Host, passed_on, sha256_hex};
+use super::state::{Intent, State, Task, TaskState, WsState};
+use super::{Ctx, brief, cli, ingest, release};
 
 /// The remote machine a placement goes to, or `None` for a local one.
 /// Rungs 4 and 5 create local spaces and are never remote.
@@ -33,12 +35,12 @@ pub(super) fn target(
     a: &cli::TaskStart,
 ) -> Result<Option<String>> {
     let derived = match target {
-        Target::Space(id) => remote::machine_of(id).map(str::to_owned),
+        Target::Space(id) => remote::qualifier_of(id).map(str::to_owned),
         Target::WorkstreamSpace => state
             .workstreams
             .get(ws)
             .and_then(|w| w.space.as_ref())
-            .and_then(|s| remote::machine_of(&s.id))
+            .and_then(|s| remote::qualifier_of(&s.id))
             .map(str::to_owned),
         Target::Session => a
             .session_of
@@ -51,7 +53,7 @@ pub(super) fn target(
             if a.on.is_some() {
                 return Err(refuse(
                     "remote_rung_unsupported",
-                    "rungs 4 and 5 create local spaces; a remote delegate uses rung 3 with a qualified space, or rungs 1 and 2 after it",
+                    "rungs 4 and 5 create local spaces; a remote delegate uses rung 3 with a qualified space, or rung 2 after it",
                 ));
             }
             None
@@ -71,14 +73,19 @@ pub(super) fn target(
 }
 
 /// The host's `prepare` reply.
-#[derive(Debug, Deserialize)]
-struct Prepared {
-    argv: Vec<String>,
-    session: Option<SessionRef>,
-    result: PathBuf,
-    cli: String,
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Prepared {
+    pub cwd: PathBuf,
+    pub checkout: Checkout,
+    pub exe: PathBuf,
+    pub result: PathBuf,
+    pub cli: String,
     #[serde(default)]
-    send_text: Option<String>,
+    pub session: Option<SessionRef>,
+}
+#[derive(Deserialize)]
+struct LaunchReply {
+    launch: Launched,
 }
 
 /// The allowlisted OMP role the host offers, with its usage gate applied.
@@ -86,7 +93,7 @@ fn host_role(
     host: &Host,
     a: &cli::TaskStart,
     name: &str,
-    cwd: &Path,
+    cwd: &std::path::Path,
 ) -> Result<(HelloRole, Value)> {
     let hello = host.hello()?;
     let role = hello
@@ -97,25 +104,38 @@ fn host_role(
         .ok_or_else(|| {
             refuse(
                 "remote_role_not_allowed",
-                format!("{} does not offer role {name} to this coordinator", host.machine),
+                format!(
+                    "{} does not offer role {name} to this coordinator",
+                    host.machine
+                ),
             )
         })?;
     if role.harness != "omp" {
         return Err(refuse(
             "remote_harness_unsupported",
-            format!("role {name} uses {}; remote delegates run omp only", role.harness),
+            format!(
+                "role {name} uses {}; remote delegates run omp only",
+                role.harness
+            ),
         ));
     }
     if !role.program_ok {
         return Err(refuse(
-            "harness_unavailable",
-            format!("role '{name}' cannot start on {}", host.machine),
+            "remote_program_unpinned",
+            format!(
+                "role '{name}' has no pinned native program on {}",
+                host.machine
+            ),
         ));
     }
     if !hello.cwd_roots.iter().any(|root| cwd.starts_with(root)) {
         return Err(refuse(
             "remote_cwd_not_allowed",
-            format!("{} is outside the roots {} allows", cwd.display(), host.machine),
+            format!(
+                "{} is outside the roots {} allows",
+                cwd.display(),
+                host.machine
+            ),
         ));
     }
     let status = role
@@ -138,53 +158,15 @@ fn host_role(
     Ok((role, usage))
 }
 
-/// The task's agent while it still runs on its host as journaled.
-fn live(ctx: &Ctx, t: &Task) -> Result<Option<Term>> {
-    let Some(address) = &t.terminal else {
-        return Ok(None);
-    };
-    Ok(ctx
-        .hc
-        .get(address)?
-        .filter(|term| term.live() && term.pid == t.pid && Some(term.created_ms) == t.created_ms))
-}
-
-/// The pinned host of a remote task, which must still be the core it ran on.
-fn task_host(ctx: &Ctx, t: &Task) -> Result<Host> {
-    let pinned = t.host.as_ref().context("task is not remote")?;
-    let host = Host::pin(ctx, &pinned.machine)?;
-    if host.core_id != pinned.core_id {
-        return Err(refuse(
-            "remote_identity_mismatch",
-            format!(
-                "{} is now pinned to another core than the one {} ran on",
-                pinned.machine,
-                t.id.as_str()
-            ),
-        ));
-    }
-    Ok(host)
-}
-
-/// The recorded destination and ownership of a live remote agent.
-fn destination(state: &State, term: &Term, t: &Task) -> Result<()> {
-    let space = t.space.as_deref().context("task has no space")?;
-    if term.label("herdr.space") != Some(remote::local_of(space)) {
-        return Err(refuse(
-            "space_unavailable",
-            "terminal destination differs from the recorded space",
-        ));
-    }
-    if !place::owns_terminal(state, term, &t.id) {
-        return Err(refuse("terminal_not_owned", "task terminal is not owned"));
-    }
-    Ok(())
-}
-
-/// Confirm with the host that `t`'s agent is still the bound incarnation.
-pub(super) fn confirm(host: &Host, t: &Task) -> Result<()> {
+/// Confirm with the host, right now, that the task's bound agent is the
+/// original incarnation; returns its terminal as the host reports it.
+pub(super) fn confirm(host: &Host, t: &Task) -> Result<Term> {
+    let binding = t
+        .remote_binding
+        .as_ref()
+        .ok_or_else(|| refuse("not_bound", "the remote agent never started"))?;
     let verified = host.verify(t.id.as_str()).map_err(passed_on)?;
-    if !verified.bound_to(t, &host.machine) {
+    if !verified.bound_to(binding) {
         return Err(refuse(
             "incarnation_mismatch",
             format!(
@@ -195,7 +177,70 @@ pub(super) fn confirm(host: &Host, t: &Task) -> Result<()> {
             ),
         ));
     }
-    Ok(())
+    let mut term = verified
+        .term
+        .context("the host reported no terminal for a bound agent")?;
+    term.address = host.address(&binding.incarnation.terminal);
+    Ok(term)
+}
+
+fn prepare(
+    host: &Host,
+    task: &TaskId,
+    ws: &WsId,
+    p: &RemotePlacement,
+    title: &str,
+    brief: &[u8],
+) -> Result<Prepared> {
+    host.call_as(
+        "prepare",
+        &[
+            ("task", task.as_str().to_owned()),
+            ("ws", ws.as_str().to_owned()),
+            ("role", p.role.clone()),
+            ("cwd", p.cwd.to_string_lossy().into_owned()),
+            ("space", p.space.clone()),
+            ("title", title.to_owned()),
+        ],
+        Some(brief),
+    )
+}
+
+/// The entries that record a launched agent as the task's, in one append.
+fn started_entries(
+    host: &Host,
+    ws: &WsId,
+    task: &TaskId,
+    space: &str,
+    title: &str,
+    prepared: &Prepared,
+    launched: &Launched,
+) -> Vec<(Option<WsId>, Option<TaskId>, Kind)> {
+    let entry = |kind: Kind| (Some(ws.clone()), Some(task.clone()), kind);
+    let address = host.address(&launched.incarnation.terminal);
+    let mut tab = ResourceRef::new(ResType::Tab, address.clone());
+    tab.space = Some(space.to_owned());
+    vec![
+        entry(Kind::ResCreated(tab)),
+        entry(Kind::TaskStarted {
+            terminal: address,
+            tab: None,
+            tab_name: title.to_owned(),
+            space: space.to_owned(),
+            cwd: prepared.cwd.clone(),
+            pid: Some(launched.incarnation.pid),
+            created_ms: launched.incarnation.created_ms,
+            session: prepared.session.clone(),
+            resumed: false,
+            remote: Some(RemoteStart {
+                core_id: host.core_id.clone(),
+                incarnation: launched.incarnation.clone(),
+                cli: prepared.cli.clone(),
+                result: prepared.result.clone(),
+                exe: launched.exe.clone(),
+            }),
+        }),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,7 +263,23 @@ pub fn task_start(
     if w.state != WsState::Open {
         return Err(refuse("ws_not_open", "workstream is not open"));
     }
-    let previous = place::predecessor(&state, &ws, a)?;
+    if let Some(p) = place::predecessor(&state, &ws, a)? {
+        // Continuing a remote agent as a new task is a v1 limit: follow-ups
+        // go to the same task with `task send`.
+        return Err(match p.state {
+            TaskState::Dormant | TaskState::Closed => refuse(
+                "remote_resume_unsupported",
+                "a remote session cannot be resumed",
+            ),
+            _ => refuse(
+                "remote_handover_unsupported",
+                format!(
+                    "a running remote agent is not handed a new task; use task send {}",
+                    p.id.as_str()
+                ),
+            ),
+        });
+    }
     if !remote::Machines::load(&ctx.paths)?
         .machines
         .contains_key(&machine)
@@ -228,9 +289,8 @@ pub fn task_start(
             format!("machine {machine} is not enrolled in machines.json"),
         ));
     }
-    let missing = |what: &'static str| refuse("no_space", what);
-    let (space, cwd, space_label) = match (a.space.as_deref(), &previous) {
-        (Some(id), _) => {
+    let (space, cwd, space_label) = match a.space.as_deref() {
+        Some(id) => {
             let mut spaces = snapshot.spaces.iter().filter(|s| s.id == id);
             let s = spaces.next().ok_or_else(|| {
                 refuse(
@@ -252,49 +312,39 @@ pub fn task_start(
             }
             (s.id.clone(), PathBuf::from(&s.folder), Some(s.name.clone()))
         }
-        (None, Some(p)) => (
-            p.space.clone().ok_or_else(|| missing("predecessor has no space"))?,
-            p.cwd.clone().ok_or_else(|| missing("predecessor has no cwd"))?,
-            None,
-        ),
-        (None, None) => (
+        None => (
             w.space
                 .as_ref()
-                .ok_or_else(|| missing("workstream has no space"))?
+                .ok_or_else(|| refuse("no_space", "workstream has no space"))?
                 .id
                 .clone(),
-            w.cwd.clone().ok_or_else(|| missing("workstream has no cwd"))?,
+            w.cwd
+                .clone()
+                .ok_or_else(|| refuse("no_space", "workstream has no cwd"))?,
             None,
         ),
     };
+    let raw_space = remote::local_of(&space).to_owned();
+    // Reachability and identity are checked before anything is recorded.
     let host = Host::pin(ctx, &machine)?;
-    if let Some(p) = &previous {
-        if p.host.as_ref().map(|h| h.core_id.as_str()) != Some(host.core_id.as_str()) {
-            return Err(refuse(
-                "remote_identity_mismatch",
-                format!("{} is now pinned to another core", host.machine),
-            ));
-        }
-    }
     let role_name = a
         .role
         .clone()
-        .or_else(|| previous.as_ref().map(|p| p.role.clone()))
         .ok_or_else(|| refuse("role_invalid", "role required"))?;
     let (role, usage) = host_role(&host, a, &role_name, &cwd)?;
-    if let Some(p) = &previous {
-        let term = live(ctx, p)?.ok_or_else(|| {
-            refuse(
-                "remote_resume_unsupported",
-                "the predecessor's remote agent is not running; a remote session cannot be resumed",
-            )
-        })?;
-        return handover(
-            ctx, c, a, &j, &host, rejected, p, term, &role, usage, input,
-        );
-    }
-
     let title = a.title.clone().unwrap_or_else(|| brief::title_of(input));
+    let placement = RemotePlacement {
+        machine: host.machine.clone(),
+        core_id: host.core_id.clone(),
+        space: raw_space,
+        cwd: cwd.clone(),
+        role: role.name.clone(),
+        brief_sha256: sha256_hex(input.as_bytes()),
+        checkout: None,
+        exe: None,
+    };
+
+    // The task id is reserved in the journal before any host call that acts.
     let mut l = j.lock()?;
     let state = l.state();
     let w = state
@@ -328,7 +378,10 @@ pub fn task_start(
         usage: Some(usage.clone()),
     })];
     let adopted = state.resources.iter().any(|r| {
-        r.r.r#type == ResType::Space && r.r.name == space && r.ws.as_ref() == Some(&ws) && !r.released
+        r.r.r#type == ResType::Space
+            && r.r.name == space
+            && r.ws.as_ref() == Some(&ws)
+            && !r.released
     });
     if !adopted {
         let mut r = ResourceRef::new(ResType::Space, space.clone());
@@ -338,88 +391,72 @@ pub fn task_start(
     }
     let mut intent = ResourceRef::new(ResType::Tab, id.as_str());
     intent.space = Some(space.clone());
+    intent.remote = Some(placement.clone());
     items.push(entry(Kind::ResIntent(intent)));
     l.append(&c.actor(), ctx.now(), items)?;
     drop(l);
 
-    let mut args = remote::task_arg(id.as_str());
-    args.extend([
-        "--ws".into(),
-        ws.as_str().into(),
-        "--role".into(),
-        role.name.clone(),
-        "--cwd".into(),
-        cwd.to_string_lossy().into_owned(),
-        "--title".into(),
-        title.clone(),
-    ]);
-    let prepared: Prepared = match host
-        .call_as("prepare", &args, Some(input.as_bytes()))
-        .map_err(passed_on)
-    {
-        Ok(p) => p,
-        Err(e) => {
-            // Nothing was launched: the task closes and its intent is released.
-            place::launch_failed(ctx, &j, c, &ws, &id, &e)?;
-            return Err(e);
+    // A failure that may have reached the host keeps the intent; reconcile
+    // finishes it from the recorded placement. A refusal closes the task.
+    let unsettled = |e: anyhow::Error| {
+        if remote::definite(&e) {
+            let e = passed_on(e);
+            match place::launch_failed(ctx, &j, c, &ws, &id, &e) {
+                Ok(()) => e,
+                Err(journal) => journal,
+            }
+        } else {
+            refuse(
+                "remote_unreachable",
+                format!(
+                    "{} did not answer while starting {}; it is finished or retained when the host is reachable: {e:#}",
+                    host.machine,
+                    id.as_str()
+                ),
+            )
         }
     };
-    let spec = RunSpec {
-        on: Some(host.machine.clone()),
-        name: id.as_str().into(),
-        cwd: cwd.clone(),
-        labels: vec![
-            ("herdr.space".into(), remote::local_of(&space).into()),
-            ("coord.managed".into(), "1".into()),
-            ("coord.role".into(), "delegate".into()),
-            ("coord.ws".into(), ws.as_str().into()),
-            ("coord.task".into(), id.as_str().into()),
-            ("coord.origin".into(), host.origin.clone()),
-        ],
-        argv: prepared.argv.clone(),
-    };
-    // A failed or lost run reply may still have started the agent: the
-    // intent stays for reconcile, which binds whatever runs and never runs twice.
-    let term = match ctx.hc.run(&spec) {
-        Ok(term) => term,
-        Err(e) => return Err(run_failed(ctx, c, &ws, &id, &host, e)),
-    };
-    let incarnation = bind(&host, &id, &term).map_err(|e| anyhow::Error::new(PostLaunchError(e)))?;
-    let mut tab = ResourceRef::new(ResType::Tab, term.address.clone());
-    tab.space = Some(space.clone());
+    let prepared = prepare(&host, &id, &ws, &placement, &title, input.as_bytes())
+        .map_err(unsettled)?;
     j.lock()?.append(
         &c.actor(),
         ctx.now(),
-        vec![
-            entry(Kind::ResCreated(tab)),
-            entry(Kind::TaskStarted {
-                terminal: term.address.clone(),
-                tab: None,
-                tab_name: title.clone(),
-                space: space.clone(),
-                cwd: cwd.clone(),
-                pid: term.pid,
-                created_ms: term.created_ms,
-                session: prepared.session.clone(),
-                resumed: false,
-                remote: Some(RemoteStart {
-                    incarnation: super::kinds::Incarnation {
-                        starttime: incarnation.starttime,
-                        boot_id: incarnation.boot_id,
-                    },
-                    cli: prepared.cli.clone(),
-                    result: prepared.result.clone(),
-                }),
-            }),
-        ],
+        vec![entry(Kind::TaskRemotePrepared {
+            cwd: prepared.cwd.clone(),
+            checkout: prepared.checkout.clone(),
+            exe: prepared.exe.clone(),
+        })],
     )?;
-    let tab = own_tab(ctx, &term.address, &title).map_err(PostLaunchError)?;
+    let launched = match host.call_as::<LaunchReply>("launch", &remote::task_arg(id.as_str()), None)
+    {
+        Ok(reply) => reply.launch,
+        Err(e) if remote::refusal(&e) == Some("launch_ambiguous") => {
+            let reason = format!("{e:#}");
+            j.lock()?.append(
+                &c.actor(),
+                ctx.now(),
+                vec![entry(Kind::TaskRemoteAmbiguous {
+                    reason: reason.clone(),
+                })],
+            )?;
+            return Err(refuse("launch_ambiguous", reason));
+        }
+        Err(e) => return Err(unsettled(e)),
+    };
+    j.lock()?.append(
+        &c.actor(),
+        ctx.now(),
+        started_entries(&host, &ws, &id, &space, &title, &prepared, &launched),
+    )?;
+    let address = host.address(&launched.incarnation.terminal);
+    let app_address = format!("{}/{}", host.machine, launched.incarnation.terminal);
+    let tab = own_tab(ctx, &space, &app_address, &title);
     let session = session(&host, &id, prepared.session.clone(), 10_000);
     j.lock()?.append(
         &c.actor(),
         ctx.now(),
         vec![entry(Kind::TaskLaunchDetails {
-            terminal: term.address.clone(),
+            terminal: address.clone(),
             tab: tab.clone(),
             session: session.clone().filter(|s| s.id.is_some()),
         })],
@@ -427,7 +464,7 @@ pub fn task_start(
     Ok(json!({
         "task": id,
         "state": "running",
-        "terminal": term.address,
+        "terminal": address,
         "space": space,
         "tab": tab,
         "session": session.and_then(|s| s.id),
@@ -436,310 +473,160 @@ pub fn task_start(
     }))
 }
 
-/// Bind the agent a lost run reply started, learning how it was told to
-/// report from the host's idempotent `prepare` of the same brief.
-pub(super) fn recover(
+/// Finish a remote tab intent the starting command left behind, from its
+/// recorded placement only: the idempotent `prepare` and `launch` return
+/// what the host recorded, and only the original incarnation is recorded as
+/// the task's. A revived or unrecorded agent is never owned.
+pub fn recover_intent(
+    paths: &CoordPaths,
     host: &Host,
-    t: &Task,
-    cwd: &Path,
-    input: &[u8],
-    term: &Term,
-) -> Result<(RemoteStart, Option<SessionRef>)> {
-    let mut args = remote::task_arg(t.id.as_str());
-    args.extend([
-        "--ws".into(),
-        t.ws.as_str().into(),
-        "--role".into(),
-        t.role.clone(),
-        "--cwd".into(),
-        cwd.to_string_lossy().into_owned(),
-        "--title".into(),
-        t.title.clone(),
-    ]);
-    let prepared: Prepared = host
-        .call_as("prepare", &args, Some(input))
-        .map_err(passed_on)?;
-    let inc = bind(host, &t.id, term)?;
-    Ok((
-        RemoteStart {
-            incarnation: super::kinds::Incarnation {
-                starttime: inc.starttime,
-                boot_id: inc.boot_id,
-            },
-            cli: prepared.cli,
-            result: prepared.result,
-        },
-        prepared.session,
-    ))
-}
-
-/// Bind a started terminal on the host and check it is the one hc reported.
-fn bind(host: &Host, id: &TaskId, term: &Term) -> Result<HostIncarnation> {
-    let mut args = remote::task_arg(id.as_str());
-    args.extend([
-        "--terminal".into(),
-        remote::local_of(&term.address).to_owned(),
-    ]);
-    #[derive(Deserialize)]
-    struct Bound {
-        incarnation: HostIncarnation,
+    intent: &Intent,
+    now: &dyn Fn() -> u64,
+) -> Result<()> {
+    let (Some(task), Some(ws), Some(p), Some(space)) = (
+        &intent.task,
+        &intent.ws,
+        &intent.r.remote,
+        intent.r.space.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    if p.core_id != host.core_id {
+        return Ok(());
     }
-    let bound: Bound = host.call_as("bind", &args, None).map_err(passed_on)?;
-    let inc = bound.incarnation;
-    anyhow::ensure!(
-        Some(inc.pid) == term.pid
-            && inc.created_ms == term.created_ms
-            && inc.terminal == remote::local_of(&term.address),
-        "host bound another process than the one started"
-    );
-    Ok(inc)
-}
-
-/// Record why a remote run gave no terminal; the intent stays.
-fn run_failed(
-    ctx: &Ctx,
-    c: &Caller,
-    ws: &WsId,
-    id: &TaskId,
-    host: &Host,
-    e: anyhow::Error,
-) -> anyhow::Error {
-    match error_kind(&e) {
-        Some("name_taken") => refuse(
-            "name_taken",
-            format!(
-                "a terminal named {} already runs on {}; reconcile adopts it without a second launch",
-                id.as_str(),
-                host.machine
-            ),
-        ),
-        Some("unavailable") => {
-            let finding = Kind::ReconcileFinding {
-                code: "remote_unreachable".into(),
-                summary: format!(
-                    "{} became unavailable while starting {}; its intent is kept",
-                    host.machine,
-                    id.as_str()
-                ),
-            };
-            if let Err(e) = place::append(ctx, c, Some(ws.clone()), Some(id.clone()), finding) {
-                return e;
-            }
-            refuse(
-                "remote_unreachable",
-                format!("{} became unavailable while starting the task", host.machine),
-            )
+    let j = Journal::with_context(paths, super::new_op()?, None)?;
+    let state = j.read_state()?;
+    let Some(t) = state.tasks.get(task).filter(|t| t.state == TaskState::Placed) else {
+        return Ok(());
+    };
+    let entry = |kind: Kind| (Some(ws.clone()), Some(task.clone()), kind);
+    let actor = Actor::Watcher;
+    let brief = std::fs::read(&t.brief)?;
+    let abandon = |reason: String| -> Result<()> {
+        let mut lock = j.lock()?;
+        if lock.state().intents.contains_key(&intent.seq) {
+            place::abandon_launch(&mut lock, &actor, now(), ws, task, &reason)?;
         }
-        _ => anyhow::Error::new(PostLaunchError(e)),
+        Ok(())
+    };
+    if sha256_hex(&brief) != p.brief_sha256 {
+        return abandon("the brief changed after placement".into());
     }
+    let prepared = match prepare(host, task, ws, p, &t.title, &brief) {
+        Ok(prepared) => prepared,
+        Err(e) if remote::definite(&e) => return abandon(format!("launch failed: {e:#}")),
+        Err(e) => return Err(e),
+    };
+    if p.checkout.is_none() {
+        j.lock()?.append(
+            &actor,
+            now(),
+            vec![entry(Kind::TaskRemotePrepared {
+                cwd: prepared.cwd.clone(),
+                checkout: prepared.checkout.clone(),
+                exe: prepared.exe.clone(),
+            })],
+        )?;
+    }
+    let ambiguous = |reason: String| -> Result<()> {
+        j.lock()?
+            .append(&actor, now(), vec![entry(Kind::TaskRemoteAmbiguous { reason })])?;
+        Ok(())
+    };
+    let launched = match host.call_as::<LaunchReply>("launch", &remote::task_arg(task.as_str()), None) {
+        Ok(reply) => reply.launch,
+        Err(e) if remote::refusal(&e) == Some("launch_ambiguous") => {
+            return ambiguous(format!("{e:#}"));
+        }
+        Err(e) if remote::definite(&e) => return abandon(format!("launch failed: {e:#}")),
+        Err(e) => return Err(e),
+    };
+    let verified = host.verify(task.as_str())?;
+    if verified.state == "replaced" {
+        return ambiguous(format!(
+            "the agent launched for {} was replaced before its start was recorded",
+            task.as_str()
+        ));
+    }
+    let mut lock = j.lock()?;
+    if !lock.state().intents.contains_key(&intent.seq) {
+        return Ok(());
+    }
+    let mut entries = started_entries(host, ws, task, space, &t.title, &prepared, &launched);
+    // A crash between the two lines of the start left the tab recorded already.
+    let address = host.address(&launched.incarnation.terminal);
+    if lock
+        .state()
+        .resources
+        .iter()
+        .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released)
+    {
+        entries.remove(0);
+    }
+    lock.append(&actor, now(), entries)?;
+    Ok(())
 }
 
-/// Wait for the terminal's app tab and name it after the task.
-fn own_tab(ctx: &Ctx, address: &str, title: &str) -> Result<Option<String>> {
+/// The task's app tab once the app shows exactly our terminal in one tab of
+/// the recorded space; only such a tab is renamed after the task.
+fn own_tab(ctx: &Ctx, space: &str, app_address: &str, title: &str) -> Option<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let tab = loop {
-        if let Ok(snapshot) = ctx.app.ls() {
-            if let Some((_, tab)) = snapshot.tab_of(address) {
-                break Some(tab.id.clone());
+        let found = ctx.app.ls().ok().and_then(|snapshot| {
+            let space = snapshot.space(space)?;
+            let mut holders = space
+                .tabs
+                .iter()
+                .filter(|t| t.terminals.iter().any(|p| p.terminal == app_address));
+            match (holders.next(), holders.next()) {
+                (Some(tab), None) => Some(tab.clone()),
+                _ => None,
             }
+        });
+        if let Some(tab) = found {
+            break Some(tab);
         }
         if Instant::now() >= deadline {
             break None;
         }
         std::thread::sleep(Duration::from_millis(250));
-    };
-    if let Some(tab) = &tab {
-        ctx.app
-            .command("tab.rename", json!({"id": tab, "name": title}))?;
+    }?;
+    if tab.terminals.iter().all(|p| p.terminal == app_address) {
+        let _ = ctx
+            .app
+            .command("tab.rename", json!({"id": tab.id, "name": title}));
     }
-    Ok(tab)
+    Some(tab.id)
 }
 
 /// The task's session with the id the host discovered, if any.
-pub fn session(host: &Host, id: &TaskId, base: Option<SessionRef>, wait_ms: u64) -> Option<SessionRef> {
+pub fn session(
+    host: &Host,
+    id: &TaskId,
+    base: Option<SessionRef>,
+    wait_ms: u64,
+) -> Option<SessionRef> {
     let mut base = base?;
     if base.id.is_some() {
         return Some(base);
     }
-    let mut args = remote::task_arg(id.as_str());
-    args.extend(["--wait-ms".into(), wait_ms.to_string()]);
-    if let Ok(reply) = host.call("session", &args, None) {
-        base.id = reply["session_id"].as_str().map(str::to_owned);
-    }
+    let reply = host
+        .call(
+            "session",
+            &[
+                ("task", id.as_str().to_owned()),
+                ("wait_ms", wait_ms.to_string()),
+            ],
+            None,
+        )
+        .ok()?;
+    base.id = reply["session_id"].as_str().map(str::to_owned);
     Some(base)
 }
 
-/// Rung 1 with a running remote predecessor: its agent takes the brief as
-/// its next turn under the new task.
-#[allow(clippy::too_many_arguments)]
-fn handover(
-    ctx: &Ctx,
-    c: &Caller,
-    a: &cli::TaskStart,
-    j: &Journal,
-    host: &Host,
-    rejected: &[Rejected],
-    p: &Task,
-    term: Term,
-    role: &HelloRole,
-    usage: Value,
-    input: &str,
-) -> Result<Value> {
-    let state = j.read_state()?;
-    destination(&state, &term, p)?;
-    place::send_guard(&term)?;
-    confirm(host, p)?;
-    let ws = p.ws.clone();
-    let id = {
-        let w = state.workstreams.get(&ws).context("unknown workstream")?;
-        TaskId::new(&ws, w.tasks.iter().map(TaskId::n).max().unwrap_or(0) + 1)
-    };
-    let title = a.title.clone().unwrap_or_else(|| brief::title_of(input));
-    let cwd = p.cwd.clone().context("predecessor has no cwd")?;
-    let mut args = remote::task_arg(id.as_str());
-    args.extend([
-        "--ws".into(),
-        ws.as_str().into(),
-        "--role".into(),
-        p.role.clone(),
-        "--cwd".into(),
-        cwd.to_string_lossy().into_owned(),
-        "--handover".into(),
-    ]);
-    let prepared: Prepared = host
-        .call_as("prepare", &args, Some(input.as_bytes()))
-        .map_err(passed_on)?;
-    let text = prepared
-        .send_text
-        .clone()
-        .context("host prepared no hand-over text")?;
-    let previous_start = p.remote.clone().context("predecessor has no remote start")?;
-    let _guard = ctx.terminal_lock(&term.address)?;
-    let mut l = j.lock()?;
-    let state = l.state();
-    let w = state
-        .workstreams
-        .get(&ws)
-        .filter(|w| w.state == WsState::Open)
-        .ok_or_else(|| refuse("ws_not_open", "workstream is not open"))?;
-    if w.tasks.iter().any(|t| *t == id) {
-        return Err(super::error::not_ready(
-            "task_busy",
-            "another task was placed meanwhile; retry",
-        ));
-    }
-    if !place::owns_terminal(state, &term, &p.id) {
-        return Err(refuse("terminal_not_owned", "predecessor terminal is not owned"));
-    }
-    let follows = place::followed_task(state, a, Some(p))?;
-    let brief_path = ctx.paths.brief(id.as_str());
-    std::fs::write(&brief_path, input)?;
-    let entry = |kind: Kind| (Some(ws.clone()), Some(id.clone()), kind);
-    let space = p.space.clone().context("predecessor has no space")?;
-    l.append(
-        &c.actor(),
-        ctx.now(),
-        vec![
-            entry(Kind::TaskPlaced {
-                rung: a.rung,
-                reason: a.reason.clone(),
-                rejected: rejected.to_vec(),
-                role: role.name.clone(),
-                harness: role.harness.clone(),
-                model: role.model.clone(),
-                effort: role.effort.clone(),
-                title: title.clone(),
-                brief: brief_path.clone(),
-                session_of: Some(p.id.clone()),
-                session: p.session.clone(),
-                request: a.request.clone(),
-                follows,
-                role_hash: String::new(),
-                brief_bytes: input.len() as u64,
-                host: Some(host.host_ref()),
-                usage: Some(usage.clone()),
-            }),
-            (
-                Some(ws.clone()),
-                Some(p.id.clone()),
-                Kind::TaskClosed {
-                    reason: format!("superseded by {}", id.as_str()),
-                    outcome: Some(TaskOutcome::Superseded),
-                },
-            ),
-            entry(Kind::TaskStarted {
-                terminal: term.address.clone(),
-                tab: p.tab.clone(),
-                tab_name: title.clone(),
-                space: space.clone(),
-                cwd,
-                pid: term.pid,
-                created_ms: term.created_ms,
-                session: p.session.clone(),
-                resumed: true,
-                remote: Some(RemoteStart {
-                    incarnation: previous_start.incarnation,
-                    cli: prepared.cli,
-                    result: prepared.result,
-                }),
-            }),
-            entry(Kind::TaskSent {
-                message: brief_path,
-                via: SendVia::Send,
-                terminal: term.address.clone(),
-                started: None,
-            }),
-        ],
-    )?;
-    drop(l);
-    let labels = [("coord.task", id.as_str()), ("coord.ws", ws.as_str())];
-    // The host binds the agent afresh right before the send; it must still be
-    // the predecessor's journaled incarnation.
-    let delivered = ctx
-        .hc
-        .label(&term.address, &labels)
-        .and_then(|()| bind(host, &id, &term))
-        .and_then(|inc| {
-            if remote::journaled(p).as_ref() == Some(&inc) {
-                Ok(())
-            } else {
-                Err(refuse(
-                    "incarnation_mismatch",
-                    format!(
-                        "the agent of {} on {} is not the one started",
-                        p.id.as_str(),
-                        host.machine
-                    ),
-                ))
-            }
-        })
-        .and_then(|()| ctx.hc.send(&term.address, &text).map(drop));
-    if let Err(e) = delivered {
-        let attention = Kind::TaskAttention {
-            state: AttentionState::Error,
-            msg: Some(format!("handover failed: {e}")),
-        };
-        place::append(ctx, c, Some(ws.clone()), Some(id.clone()), attention)?;
-        return Err(e);
-    }
-    if let Some(tab) = &p.tab {
-        ctx.app
-            .command("tab.rename", json!({"id": tab, "name": title}))?;
-    }
-    Ok(json!({
-        "task": id,
-        "state": "running",
-        "terminal": term.address,
-        "space": space,
-        "tab": p.tab,
-        "session": p.session.as_ref().and_then(|s| s.id.clone()),
-        "usage": usage,
-        "host": host.host_ref(),
-    }))
-}
-
-/// A follow-up to a remote task's running agent. A remote session is never
-/// resumed cold, and nothing is sent unless the host confirms the agent.
+/// A follow-up to a remote task's running agent. It is recorded as pending,
+/// the host confirms the original agent, and only a delivered message is
+/// recorded as sent; a failed or unconfirmed one leaves any question open.
 pub fn task_send(
     ctx: &Ctx,
     c: &Caller,
@@ -748,29 +635,241 @@ pub fn task_send(
     t: &Task,
     text: &str,
 ) -> Result<Value> {
-    let host = task_host(ctx, t)?;
-    let start = t.remote.as_ref().ok_or_else(|| {
+    if let Some(reason) = &t.remote_ambiguous {
+        return Err(refuse(
+            "launch_ambiguous",
+            format!("the remote agent cannot be proven to be this task's: {reason}"),
+        ));
+    }
+    let binding = t.remote_binding.as_ref().ok_or_else(|| {
         refuse(
             "remote_resume_unsupported",
             "the remote agent never started; a remote session cannot be resumed",
         )
     })?;
-    let term = match t.state {
-        TaskState::Dormant | TaskState::Placed => None,
-        _ => live(ctx, t)?,
-    }
-    .ok_or_else(|| {
-        refuse(
+    if matches!(t.state, TaskState::Dormant | TaskState::Placed) {
+        return Err(refuse(
             "remote_resume_unsupported",
             "the remote agent is not running; a remote session cannot be resumed",
-        )
-    })?;
-    destination(state, &term, t)?;
-    let message = brief::follow_up(text, &start.cli, &start.result);
+        ));
+    }
+    let pinned = t.host.as_ref().context("task is not remote")?;
+    let host = Host::of_task(ctx, pinned)?;
+    let address = host.address(&binding.incarnation.terminal);
+    if t.terminal.as_deref() != Some(address.as_str()) {
+        return Err(refuse("terminal_not_owned", "task terminal is not owned"));
+    }
+    let _guard = ctx.terminal_lock(&address)?;
+    let message = brief::follow_up(text, &binding.cli, &binding.result);
     let path = ctx.paths.brief(&format!(
         "{}-followup-{}",
         t.id.as_str(),
         state.last_seq + 1
     ));
-    place::send_to_terminal(ctx, c, j, t, &term, &path, &message, &|| confirm(&host, t))
+    std::fs::write(&path, &message)?;
+    let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
+    {
+        let mut l = j.lock()?;
+        let current = l
+            .state()
+            .tasks
+            .get(&t.id)
+            .ok_or_else(|| refuse("unknown_task", "task disappeared"))?;
+        if current.state != t.state || current.terminal != t.terminal {
+            return Err(super::error::not_ready(
+                "agent_not_ready",
+                "task changed before send",
+            ));
+        }
+        l.append(
+            &c.actor(),
+            ctx.now(),
+            vec![entry(Kind::TaskSendPending {
+                message: path.clone(),
+                terminal: address.clone(),
+            })],
+        )?;
+    }
+    let failed = |reason: String| -> Result<()> {
+        j.lock()?.append(
+            &c.actor(),
+            ctx.now(),
+            vec![entry(Kind::TaskSendFailed { reason })],
+        )?;
+        Ok(())
+    };
+    let steered = match confirm(&host, t).and_then(|term| place::delivery_steers(ctx, t, &term)) {
+        Ok(steered) => steered,
+        Err(e) => {
+            failed(format!("{e:#}"))?;
+            return Err(e);
+        }
+    };
+    let outcome = if steered {
+        ctx.hc.steer(&address, &message)
+    } else {
+        ctx.hc.send(&address, &message)
+    };
+    match outcome {
+        Ok(sent) => {
+            j.lock()?.append(
+                &c.actor(),
+                ctx.now(),
+                vec![entry(Kind::TaskSent {
+                    message: path,
+                    via: SendVia::Send,
+                    terminal: address,
+                    started: sent.started,
+                })],
+            )?;
+            Ok(json!({
+                "task": t.id,
+                "sent": true,
+                "delivery": if steered { "steering" } else { "new_turn" },
+                "steered": steered,
+                "turn": sent.turn,
+                "started": sent.started,
+                "host": host.host_ref(),
+            }))
+        }
+        // hc refused before dispatch: certainly not delivered.
+        Err(e) if matches!(error_kind(&e), Some(kind) if kind != "unavailable") => {
+            failed(format!("{e:#}"))?;
+            Err(e)
+        }
+        Err(e) => {
+            let reason = format!("{e:#}");
+            j.lock()?.append(
+                &c.actor(),
+                ctx.now(),
+                vec![
+                    entry(Kind::TaskSendUnconfirmed {
+                        reason: reason.clone(),
+                    }),
+                    entry(Kind::TaskAttention {
+                        state: AttentionState::Error,
+                        msg: Some(format!("follow-up may not have arrived: {reason}")),
+                    }),
+                ],
+            )?;
+            Err(refuse(
+                "send_unconfirmed",
+                format!("the follow-up may or may not have reached the agent: {reason}"),
+            ))
+        }
+    }
+}
+
+/// Close a remote task: its host stops accepting filings, everything it
+/// accepted is ingested under the drain lock, and only then is the task
+/// closed with that final sequence. An unreachable host is refused unless
+/// the person discards what it still holds.
+pub fn task_close(
+    ctx: &Ctx,
+    c: &Caller,
+    j: &Journal,
+    t: &Task,
+    reason: &str,
+    outcome: Option<TaskOutcome>,
+    discard_unread: bool,
+) -> Result<Value> {
+    let pinned = t.host.as_ref().context("task is not remote")?;
+    let close = |remote: RemoteClose| -> Result<u64> {
+        let mut l = j.lock()?;
+        if l
+            .state()
+            .tasks
+            .get(&t.id)
+            .is_none_or(|t| t.state == TaskState::Closed)
+        {
+            return Err(refuse("task_closed", "task already closed"));
+        }
+        let entries = l.append(
+            &c.actor(),
+            ctx.now(),
+            vec![(
+                Some(t.ws.clone()),
+                Some(t.id.clone()),
+                Kind::TaskClosed {
+                    reason: reason.into(),
+                    outcome,
+                    remote: Some(remote),
+                },
+            )],
+        )?;
+        Ok(entries[0].seq)
+    };
+    let host = match Host::of_task(ctx, pinned) {
+        Ok(host) => host,
+        Err(e) if !discard_unread => return Err(e),
+        Err(_) => {
+            let seq = close(RemoteClose {
+                final_seq: None,
+                discard_unread: true,
+            })?;
+            let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
+            return Ok(json!({"seq": seq, "checks": checks, "discarded_unread": true}));
+        }
+    };
+    let lock = ingest::drain_lock(&ctx.paths, &t.id, Duration::from_secs(30))?;
+    let final_seq = match host.call("seal", &remote::task_arg(t.id.as_str()), None) {
+        Ok(reply) => reply["final_seq"].as_u64(),
+        // The host never prepared it: nothing was ever filed there.
+        Err(e) if remote::refusal(&e) == Some("not_prepared") => None,
+        Err(e) => return Err(passed_on(e)),
+    };
+    if let (Some(last), Some(_)) = (final_seq, &t.remote_binding) {
+        let now = || ctx.now();
+        ingest::drain_locked(&host, &ctx.paths, &t.id, &now, &lock)?;
+        let read = j.read_state()?;
+        let seen = read.tasks.get(&t.id).map_or(0, |t| t.remote_seq);
+        if seen < last {
+            return Err(super::error::not_ready(
+                "remote_unread",
+                format!(
+                    "{} holds reports through {last} but only {seen} arrived; retry the close",
+                    host.machine
+                ),
+            ));
+        }
+    }
+    let seq = close(RemoteClose {
+        final_seq,
+        discard_unread: false,
+    })?;
+    drop(lock);
+    let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
+    Ok(json!({"seq": seq, "checks": checks, "remote_final_seq": final_seq}))
+}
+
+/// Remove a closed or released remote task's host records once its host is
+/// reachable; a sealed task closed without reading discards what is left.
+pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
+    let discard = t.remote_close.as_ref().is_some_and(|c| c.discard_unread);
+    if discard {
+        match host.call("seal", &remote::task_arg(t.id.as_str()), None) {
+            Ok(_) => {}
+            Err(e) if remote::refusal(&e) == Some("not_prepared") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut args = remote::task_arg(t.id.as_str());
+    if discard {
+        args.push(("discard", "1".into()));
+    }
+    host.call("forget", &args, None)?;
+    let j = Journal::with_context(paths, super::new_op()?, None)?;
+    j.lock()?.append(
+        &Actor::Watcher,
+        now(),
+        vec![(
+            Some(t.ws.clone()),
+            Some(t.id.clone()),
+            Kind::TaskRemoteCleanup {
+                pending: false,
+                summary: format!("{} removed its records of {}", host.machine, t.id.as_str()),
+            },
+        )],
+    )?;
+    Ok(())
 }

@@ -172,6 +172,12 @@ fn task_json(t: &Task) -> Value {
     }
     obj["host"] = json!(host_name(t));
     obj["host_state"] = json!(host_state(t));
+    if let Some(reason) = &t.remote_ambiguous {
+        obj["remote_ambiguous"] = json!(reason);
+    }
+    if let Some(cleanup) = &t.remote_cleanup {
+        obj["remote_cleanup"] = json!(cleanup);
+    }
     if !t.attachments.is_empty() {
         obj["attachments"] = json!(t.attachments);
     }
@@ -260,6 +266,12 @@ pub fn board_text(state: &State, now_ms: u64, all: bool) -> String {
             out.push_str(&format!("- {}: {} ({label})", t.id.as_str(), t.title));
             if t.host.is_some() {
                 out.push_str(&format!(" [host {}: {}]", host_name(t), host_state(t)));
+                if t.remote_ambiguous.is_some() {
+                    out.push_str(" [launch ambiguous: retained, never driven]");
+                }
+                if t.remote_cleanup.is_some() {
+                    out.push_str(" [host cleanup pending]");
+                }
             }
             if let Some(summary) = &t.summary {
                 out.push_str(&format!(" — {summary}"));

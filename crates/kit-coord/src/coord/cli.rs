@@ -232,95 +232,43 @@ pub enum CoordCommand {
     /// Serve an enrolled origin as its delegate host; that origin calls it through `hc exec`.
     #[command(hide = true)]
     Remote(RemoteArgs),
+    /// Pair this coordinator with delegate host machines.
+    Machines {
+        #[command(subcommand)]
+        command: MachinesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MachinesCommand {
+    /// Enroll a Herdr machine as a delegate host. Its operator must first add
+    /// this coordinator to the host's delegate.json.
+    Enroll {
+        /// The Herdr machine name, as `hc machine ls` shows it.
+        name: String,
+        /// The absolute path of kit-coord on the host.
+        #[arg(long)]
+        cli: PathBuf,
+        /// The absolute data directory kit-coord uses on the host.
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
 pub struct RemoteArgs {
-    /// Core id of the calling origin, enrolled in delegate.json.
-    #[arg(long, global = true, default_value = "")]
-    pub origin: String,
-    /// Print JSON (always on; accepted for the origin's explicit calls).
-    #[arg(long, global = true)]
-    pub json: bool,
     #[command(subcommand)]
     pub verb: RemoteVerb,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteVerb {
-    /// Describe this host, its enrolment and allowed roles.
-    Hello,
-    /// Record a task's brief and session and return its launch command; the brief is on stdin.
-    Prepare {
+    /// Answer one signed request read from standard input.
+    Serve,
+    /// Store the pairing key of an origin already listed in delegate.json; the key is on stdin.
+    AcceptOrigin {
         #[arg(long)]
-        task: String,
-        #[arg(long)]
-        ws: String,
-        #[arg(long)]
-        role: String,
-        #[arg(long)]
-        cwd: PathBuf,
-        #[arg(long)]
-        title: Option<String>,
-        /// The brief is a follow-up handed to an agent that is already running.
-        #[arg(long)]
-        handover: bool,
-    },
-    /// Bind a prepared task to the terminal the origin started for it.
-    Bind {
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        terminal: String,
-    },
-    /// Compare the bound agent with what runs now.
-    Verify {
-        #[arg(long)]
-        task: String,
-    },
-    /// End and remove the bound agent's terminal, and only that one.
-    Kill {
-        #[arg(long)]
-        task: String,
-    },
-    /// The task's discovered harness session id.
-    Session {
-        #[arg(long)]
-        task: String,
-        #[arg(long, default_value_t = 0)]
-        wait_ms: u64,
-    },
-    /// Outbox entries after a sequence number.
-    Drain {
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        after: u64,
-    },
-    /// A chunk of an outbox entry's result or attachment.
-    Blob {
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        seq: u64,
-        #[arg(long)]
-        item: String,
-        #[arg(long)]
-        offset: u64,
-        #[arg(long)]
-        len: u64,
-    },
-    /// Delete outbox entries up to a sequence number.
-    Ack {
-        #[arg(long)]
-        task: String,
-        #[arg(long)]
-        upto: u64,
-    },
-    /// Remove a finished task's host records.
-    Forget {
-        #[arg(long)]
-        task: String,
+        origin: String,
     },
 }
 
@@ -603,6 +551,10 @@ pub enum TaskCommand {
         /// Task outcome, if known.
         #[arg(long, value_enum)]
         outcome: Option<TaskOutcomeArg>,
+        /// Close a remote task whose host is unreachable, discarding reports it
+        /// still holds; the host's records are removed once it is reachable.
+        #[arg(long)]
+        discard_unread: bool,
     },
 }
 
