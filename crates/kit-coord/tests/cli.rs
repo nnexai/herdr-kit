@@ -1692,11 +1692,15 @@ fn agy_pretrusts_owned_worktree_only_for_trusted_repo_and_task_trust_is_removed(
     let mut resumed_term = term.clone();
     resumed_term["address"] = json!("t11");
     resumed_term["turn"] = json!(0);
+    resumed_term["labels"]["herdr.space"] = started["space"].clone();
     h.queued("hc", "get", 1, &json!({"error":{"kind":"not_found"}}), 3);
     h.queue(
         "herdr-app",
         "ls",
-        &json!({"spaces":[{"id":"person-sp","name":"Person Repo","folder":trusted_repo,"machine":null,"tabs":[]}]}),
+        &json!({"spaces":[
+            {"id":"person-sp","name":"Person Repo","folder":trusted_repo,"machine":null,"tabs":[]},
+            {"id":started["space"],"name":"Owned worktree","folder":expected_cwd,"machine":null,"tabs":[]}
+        ]}),
     );
     h.queued("hc", "run", 1, &json!({"address":"t11"}), 0);
     h.queued("hc", "get", 2, &resumed_term, 0);
