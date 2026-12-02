@@ -245,6 +245,36 @@ In the Coordinator dialog, choose **Clear context** to request a fresh session
 when the coordinator is idle. While waiting, **Restart now** offers a
 confirmation before interrupting a turn. The prior session remains in history.
 
+### Delegate host setup
+
+A coordinator can place a task into an existing Space of another Herdr
+machine. That machine, the delegate host, runs the same `kit-coord` binary
+with its own data directory; it starts no coordinator or watcher and only
+answers the coordinator's calls through `hc exec`. Add the host as a Herdr
+machine first (`hc machine add host-b`), then enrol both sides by hand.
+
+On the coordinator's machine, `<data-dir>/coord/machines.json` names the
+machine, the Herdr core id `hc machine ls --json` reports for it, and the
+delegate host's `kit-coord` there:
+
+```json
+{"machines":{"host-b":{"core_id":"<core id of host-b>","cli":["/path/to/kit-coord","--data-dir","/path/to/data"]}}}
+```
+
+On the delegate host, `<data-dir>/coord/delegate.json` names the coordinator
+by its Herdr core id (`hc server status --json` on the coordinator's machine),
+the folders tasks may run in, and the roles they may use. Roles come from the
+host's own `<data-dir>/coord/roles`; only `omp` roles are accepted:
+
+```json
+{"origins":{"<core id of the coordinator machine>":{"name":"host-a","cwd_roots":["/path/to/repos"],"roles":["coord-default"]}}}
+```
+
+Check the pairing from the coordinator's machine with
+`hc exec --on host-b -- /path/to/kit-coord --data-dir /path/to/data remote hello --origin <core id> --json`.
+The coordinator then places a task with `kit-coord task start --rung 3 --space host-b/<space-id> …`;
+the board shows its host and whether that host is reachable.
+
 ### Blocked delegates
 
 The Coordinator dialog and each new coordinator session's startup read keep a **Needs you**
