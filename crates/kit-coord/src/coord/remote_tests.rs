@@ -57,6 +57,10 @@ struct World {
     truncate: Option<String>,
     /// The origin's `herdr-app ls` fails.
     app_down: bool,
+    /// Host B's next this many `hc get`s of an agent report no foreground yet.
+    fg_pending: u32,
+    /// Host B reports this program as every agent's settled foreground.
+    fg_program: Option<String>,
     pid: u32,
 }
 type Shared = Arc<Mutex<World>>;
@@ -87,7 +91,20 @@ impl Hc for HostHc {
         unreachable!("a host never starts terminals")
     }
     fn get(&self, terminal: &str) -> Result<Option<Term>> {
-        Ok(self.0.lock().unwrap().terms.get(terminal).cloned())
+        let mut w = self.0.lock().unwrap();
+        let Some(mut term) = w.terms.get(terminal).cloned() else {
+            return Ok(None);
+        };
+        if terminal != "t0" {
+            if let (Some(name), Some(fg)) = (w.fg_program.clone(), term.foreground.as_mut()) {
+                fg.name = name;
+            }
+            if w.fg_pending > 0 {
+                w.fg_pending -= 1;
+                term.foreground = None;
+            }
+        }
+        Ok(Some(term))
     }
     fn list(&self, _: bool, _: Option<(&str, &str)>) -> Result<Vec<String>> {
         Ok(self.0.lock().unwrap().terms.keys().cloned().collect())
@@ -502,6 +519,8 @@ impl Env {
             fail_once: Vec::new(),
             truncate: None,
             app_down: false,
+            fg_pending: 0,
+            fg_program: None,
             pid: std::process::id(),
         };
         Env {
@@ -1496,12 +1515,19 @@ fn host_verbs_guard_prepare_bind_verify_kill_and_forget() {
     );
     // Binding: the same incarnation again is fine; another process conflicts.
     assert!(host.call("bind", &args(&["--terminal", "t1"]), None).is_ok());
-    env.w().terms.get_mut("t1").unwrap().pid = Some(std::os::unix::process::parent_id());
+    // Another process now runs the agent in the same terminal.
+    let replace = |pid: u32| {
+        let mut w = env.w();
+        let term = w.terms.get_mut("t1").unwrap();
+        term.pid = Some(pid);
+        term.foreground.as_mut().unwrap().pid = pid as i32;
+    };
+    replace(std::os::unix::process::parent_id());
     let err = host
         .call("bind", &args(&["--terminal", "t1"]), None)
         .unwrap_err();
     assert_eq!(super::remote::refusal(&err), Some("binding_conflict"));
-    env.w().terms.get_mut("t1").unwrap().pid = Some(std::process::id());
+    replace(std::process::id());
     // Verify: bound, then finished, then missing; forget only when both allow it.
     assert_eq!(host.verify(task.as_str()).unwrap().state, "bound");
     env.report(&task, done("finished"));
@@ -1861,4 +1887,41 @@ fn qualified_addresses_get_no_unconfirmed_sends() {
     let err = place::task_start(&ctx, &person(), &a).unwrap_err();
     assert_eq!(code(&err), "incarnation_mismatch");
     assert!(env.w().sends.is_empty());
+}
+
+/// Review 2: right after `hc run` the agent's foreground may not be reported
+/// yet; `bind` waits for it to settle instead of refusing, but a settled
+/// foreign program is still refused at once.
+#[test]
+fn bind_waits_for_the_launched_program_and_refuses_a_settled_foreign_one() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    env.w().fg_pending = 2;
+    let out = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap();
+    let task = TaskId::parse(out["task"].as_str().unwrap()).unwrap();
+    assert_eq!(env.w().fg_pending, 0);
+    assert_eq!(kinds_of(&ctx, "task.started").len(), 1);
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert_eq!(state.tasks[&task].state, TaskState::Running);
+    assert!(env.host_dir(&task).join("binding.json").is_file());
+    assert_eq!(env.w().runs.len(), 1);
+    // The agent can report as itself right away.
+    assert_eq!(env.report(&task, Filing::Note("on it"))["seq"], 1);
+
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    env.w().fg_program = Some("bash".into());
+    let began = std::time::Instant::now();
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        format!("{err:#}").contains("foreground program is not the role program"),
+        "{err:#}"
+    );
+    assert!(kinds_of(&ctx, "task.started").is_empty());
+    let task = TaskId::new(&ws, 1);
+    assert!(!env.host_dir(&task).join("binding.json").exists());
+    assert_eq!(env.w().runs.len(), 1);
 }

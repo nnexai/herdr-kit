@@ -754,7 +754,7 @@ task with a finding; nothing is sent or ended.
 |---|---|
 | `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache, allowed roots. |
 | `prepare` | Checks role (allowlisted, `omp`, installed) and cwd (canonical git checkout under a root), writes the brief with the host's own CLI and result path, prepares the session, returns the launch argv. Idempotent per brief digest; another brief is `task_exists`. |
-| `bind` | Binds the prepared task to the terminal the origin started, after checking labels, owner and foreground program. Another incarnation is `binding_conflict`. |
+| `bind` | Binds the prepared task to the terminal the origin started, after checking labels, owner and foreground program. A just-started terminal may not report its foreground yet: `bind` waits up to 10 s for the terminal's own process to become its foreground, and refuses a different settled program at once. Another incarnation is `binding_conflict`. |
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now. |
 | `kill` | Ends and removes only a `bound` or `finished` agent; `replaced` is `incarnation_mismatch`. |
 | `session` | The harness session id found in the task's session directory. |
@@ -774,16 +774,24 @@ bound. Sends and watcher nudges ask the host to `verify` immediately before
 `hc send`.
 
 **Reports.** On the host, `kit-coord report` and `note` from the bound agent
-write the next numbered outbox entry atomically (result up to 1 MiB,
-attachments within the usual caps and a 50 MiB budget per task, otherwise a
-truthful reference) and set the terminal label `coord.outbox=<seq>` as a
-wake hint. The origin's watcher drains on that hint and on every reconcile,
-off its tick: it checks each blob's size and digest and the entry's
-incarnation, writes the result, stages attachments with the usual caps, and
-journals the report as the task with `remote:{machine,core_id,seq}` before
-acknowledging. The fold keeps the highest sequence, so a crash between the
-journal and the acknowledgement cannot ingest twice; a rejected entry is a
-`remote_report_rejected` finding and is acknowledged.
+write the next numbered outbox entry atomically (summary or note up to
+64 KiB, otherwise `summary_too_large`; result up to 1 MiB; attachments within
+the usual caps and a 50 MiB budget per task, otherwise a truthful reference)
+and set the terminal label `coord.outbox=<seq>` as a wake hint. The origin's
+watcher drains on that hint and on every reconcile, off its tick: it checks
+each blob's size and digest and the entry's incarnation, writes the result,
+stages attachments with the usual caps, and journals the report as the task
+with `remote:{machine,core_id,seq}` before acknowledging. The fold keeps the
+highest sequence, so a crash between the journal and the acknowledgement
+cannot ingest twice. Only a structural problem rejects an entry: an invalid
+shape, an unknown kind, another incarnation, or an entry too large for any
+drain reply (listed by the host as an `oversized` stub). A rejected entry is
+a `remote_report_rejected` finding and is acknowledged. A result that fails
+its checks is dropped with a `remote_result_rejected` finding, and a staged
+attachment that fails its transfer becomes a reference with reason
+`transfer_failed: <why>` and a `remote_attachment_rejected` finding; the
+report itself is kept. An unreachable host or a truncated reply keeps the
+entry on the host for a later drain.
 
 **Unknown is not gone.** Machine reachability comes from `hc machine ls` and
 the machines `hc ls` omits. While a host is unreachable or reports another
@@ -794,7 +802,9 @@ messaged or ended, and lifecycle commands only ever consider local
 terminals.
 
 **Release.** A remote tab is released only when its host is connected and
-pinned, the Space keeps at least one other tab (`last_tab_in_space`
+pinned, the app shows this terminal in exactly one tab of the recorded Space
+(check `tab_visible`, `tab_unknown` otherwise, also when the app snapshot
+fails), the Space keeps at least one other tab (`last_tab_in_space`
 otherwise, so the person's Space never closes) and the tab holds only this
 terminal (`tab_shared` otherwise). The host kills only the bound
 incarnation, the tab closes once empty, and the host forgets the task as a

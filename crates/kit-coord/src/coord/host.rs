@@ -573,6 +573,31 @@ fn prepare_reply(s: &Served<'_>, p: &Prepared, role: &Role) -> Result<Value> {
     Ok(reply)
 }
 
+/// How long `bind` waits for a just-started terminal's program to become its
+/// foreground, and how often it looks.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Local `hc get` of `terminal` once its foreground has settled: right after
+/// `hc run` a live terminal may report no foreground yet, or one that is not
+/// its own process. Gives up at the deadline and returns what it saw last.
+fn settled(s: &Served<'_>, terminal: &str) -> Result<Option<Term>> {
+    let deadline = std::time::Instant::now() + SETTLE;
+    loop {
+        let term = s.ctx.hc.get(terminal)?;
+        let unsettled = term.as_ref().is_some_and(|t| {
+            t.live()
+                && t.foreground
+                    .as_ref()
+                    .is_none_or(|f| u32::try_from(f.pid).ok() != t.pid)
+        });
+        if !unsettled || std::time::Instant::now() >= deadline {
+            return Ok(term);
+        }
+        std::thread::sleep(SETTLE_POLL);
+    }
+}
+
 fn bind(s: &Served<'_>, task: &TaskId, terminal: &str) -> Result<Value> {
     if terminal.contains('/') || terminal.is_empty() {
         return Err(refuse("invalid_request", "terminal must be a local address"));
@@ -580,11 +605,7 @@ fn bind(s: &Served<'_>, task: &TaskId, terminal: &str) -> Result<Value> {
     let _lock = s.lock(task)?;
     let p = s.prepared(task)?;
     let mismatch = |why: &str| refuse("terminal_mismatch", format!("terminal {terminal}: {why}"));
-    let term = s
-        .ctx
-        .hc
-        .get(terminal)?
-        .ok_or_else(|| mismatch("not found"))?;
+    let term = settled(s, terminal)?.ok_or_else(|| mismatch("not found"))?;
     if !term.live() {
         return Err(mismatch("not live"));
     }
