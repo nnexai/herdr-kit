@@ -315,10 +315,15 @@ fn live_terminal(ctx: &Ctx, task: &Task) -> Result<Option<Term>> {
     let Some(address) = &task.terminal else {
         return Ok(None);
     };
-    Ok(ctx
-        .hc
-        .get(address)?
-        .filter(|term| term.live() && term.pid == task.pid))
+    unqualified(address)?;
+    let term = ctx.hc.get(address)?;
+    if let Some(term) = &term {
+        unqualified(&term.address)?;
+        if let Some(space) = term.label("herdr.space") {
+            unqualified(space)?;
+        }
+    }
+    Ok(term.filter(|term| term.live() && term.pid == task.pid))
 }
 
 /// Only a managed terminal that is labelled for the task and recorded as its
@@ -348,10 +353,11 @@ fn repo_trusted(state: &State, snapshot: &AppSnapshot, repo: &Path) -> bool {
     snapshot
         .spaces
         .iter()
-        .any(|s| !owned_space(&s.id) && checkout_of(Path::new(&s.folder)))
+        .any(|s| local_space(snapshot, &s.id).is_ok() && !owned_space(&s.id) && checkout_of(Path::new(&s.folder)))
         || state.resources.iter().any(|r| {
             r.r.r#type == ResType::Space
                 && !r.owned
+                && local_space(snapshot, &r.r.name).is_ok()
                 && r.r.folder.as_deref().is_some_and(&checkout_of)
         })
 }
@@ -375,6 +381,56 @@ struct Placement {
     cwd: PathBuf,
     /// Name for a created space, or the current name of an adopted one.
     space_label: Option<String>,
+}
+/// Existing spaces must be demonstrably local before using local paths or
+/// controlling a terminal. Federated IDs are machine-qualified by Herdr.
+fn local_space(snapshot: &AppSnapshot, id: &str) -> Result<()> {
+    if id.contains('/') {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
+    let mut spaces = snapshot.spaces.iter().filter(|s| s.id == id);
+    let space = spaces.next().ok_or_else(|| refuse("space_unavailable", "space is unavailable; reconnect the machine or choose a local space"))?;
+    if spaces.next().is_some() {
+        return Err(refuse("space_ambiguous", "space identity is ambiguous; choose a uniquely identified local space"));
+    }
+    if space.machine.is_some() {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
+    Ok(())
+}
+
+fn unqualified(id: &str) -> Result<()> {
+    if id.contains('/') {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
+    Ok(())
+}
+
+fn live_destination(state: &State, term: &Term, task: &Task, space: &str) -> Result<()> {
+    unqualified(&term.address)?;
+    if let Some(actual) = term.label("herdr.space") {
+        unqualified(actual)?;
+        if actual != space {
+            return Err(refuse("space_unavailable", "terminal destination differs from the recorded space"));
+        }
+    } else {
+        return Err(refuse("space_unavailable", "terminal has no recorded space"));
+    }
+    if !owns_terminal(state, term, &task.id) {
+        return Err(refuse("terminal_not_owned", "task terminal is not owned"));
+    }
+    for resource in state.resources.iter().filter(|r| {
+        r.owned && !r.released && r.r.r#type == ResType::Tab
+            && r.r.name == term.address && r.task.as_ref() == Some(&task.id)
+    }) {
+        if let Some(actual) = resource.r.space.as_deref() {
+            unqualified(actual)?;
+            if actual != space {
+                return Err(refuse("space_unavailable", "owned terminal destination differs from the recorded space"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn placement(
@@ -415,6 +471,7 @@ fn placement(
             space_label: None,
         },
         Target::Space(id) => {
+            local_space(snapshot, id)?;
             let s = snapshot
                 .space(id)
                 .ok_or_else(|| missing("space not found"))?;
@@ -609,13 +666,25 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
     let last_number = w.tasks.iter().map(TaskId::n).max().unwrap_or(0);
     let id = TaskId::new(&ws, last_number.checked_add(1).context("task id overflow")?);
     let title = a.title.clone().unwrap_or_else(|| brief::title_of(&input));
+    let Placement {
+        space,
+        cwd,
+        space_label,
+    } = placement(ctx, target, state, w, previous.as_ref(), &snapshot)?;
+    if !target.creates_space() {
+        local_space(&snapshot, &space)?;
+    }
+    if previous.as_ref().and_then(|p| p.terminal.as_deref()).is_some_and(|id| id.contains('/')) {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
     // A predecessor whose agent is still running takes the brief as its next
     // turn; otherwise the role command starts or resumes a session in a new tab.
     let live_previous = match &previous {
         Some(p) => live_terminal(ctx, p)?,
         None => None,
     };
-    if let Some(term) = &live_previous {
+    if let (Some(term), Some(p)) = (&live_previous, &previous) {
+        live_destination(state, term, p, &space)?;
         send_guard(term)?;
     } else {
         // A new or resumed session runs the role's own program on this machine.
@@ -630,11 +699,6 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
             )
         })?;
     }
-    let Placement {
-        space,
-        cwd,
-        space_label,
-    } = placement(ctx, target, state, w, previous.as_ref(), &snapshot)?;
     let new_space = target.creates_space();
     let creating_worktree = matches!(target, Target::Worktree { .. });
     let trusted = w
@@ -928,6 +992,11 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
     if t.state == TaskState::Closed {
         return Err(refuse("task_closed", "task is closed"));
     }
+    let space = t.space.as_deref().ok_or_else(|| refuse("no_space", "task has no space"))?;
+    unqualified(space)?;
+    if let Some(terminal) = t.terminal.as_deref() {
+        unqualified(terminal)?;
+    }
     let message = brief::follow_up(text, &ctx.cli(), &ctx.paths.result(task));
     let path = ctx.paths.brief(&format!(
         "{}-followup-{}",
@@ -935,7 +1004,10 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
         state.last_seq + 1
     ));
     match live_terminal(ctx, t)? {
-        Some(term) => send_to_terminal(ctx, c, &j, t, &term, &path, &message),
+        Some(term) => {
+            live_destination(&state, &term, t, space)?;
+            send_to_terminal(ctx, c, &j, t, &term, &path, &message)
+        }
         None => resume_with_message(ctx, c, &j, &state, t, path, message),
     }
 }
@@ -1058,6 +1130,7 @@ fn resume_with_message(
         .ok_or_else(|| refuse("no_space", "task has no space"))?;
     let repo = state.workstreams.get(&t.ws).and_then(|w| w.repo.as_deref());
     let snapshot = ctx.app.ls()?;
+    local_space(&snapshot, &space)?;
     let trusted = repo.is_some_and(|repo| launch_trusted(state, &snapshot, repo, &cwd, false));
     let template = role
         .resume
@@ -1768,6 +1841,7 @@ mod placement_acceptance_tests {
         spaces: Vec<AppSpace>,
         live: bool,
         labels: Vec<Vec<(String, String)>>,
+        spaces_on_get: Option<Vec<AppSpace>>,
         sends: Vec<String>,
         journal_at_label: Vec<String>,
         report_on_rename: Option<super::super::paths::CoordPaths>,
@@ -1826,7 +1900,10 @@ mod placement_acceptance_tests {
             Ok(term)
         }
         fn get(&self, terminal: &str) -> Result<Option<Term>> {
-            let s = self.shared.borrow();
+            let mut s = self.shared.borrow_mut();
+            if let Some(spaces) = s.spaces_on_get.take() {
+                s.spaces = spaces;
+            }
             if !s.live {
                 return Ok(None);
             }
@@ -2193,6 +2270,67 @@ mod placement_acceptance_tests {
             "Do the work",
         );
     }
+    #[test]
+    fn cold_send_refuses_newer_contradictory_snapshot_before_side_effects() {
+        for case in ["remote", "missing", "ambiguous"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (ctx, rec) = setup(temp.path());
+            let ws = open(&ctx, None);
+            space(&rec, "existing", temp.path());
+            let first = start_in_space(&ctx, &ws, &input(temp.path()), "existing");
+            let id = TaskId::parse(first["task"].as_str().unwrap()).unwrap();
+            let mut changed = rec.borrow().spaces.clone();
+            match case {
+                "remote" => changed[0].machine = Some("remote".into()),
+                "missing" => changed.clear(),
+                _ => changed.push(changed[0].clone()),
+            }
+            rec.borrow_mut().spaces_on_get = Some(changed);
+            let journal = Journal::open(&ctx.paths).unwrap();
+            let before = journal.read_after(0).unwrap().len();
+            let brief = ctx.paths.brief(&format!("{}-followup-{}", id.as_str(), before + 1));
+            let result = task_send(&ctx, &person(), &id, "Next step").unwrap_err();
+            let expected = match case {
+                "remote" => "remote_placement_unsupported",
+                "missing" => "space_unavailable",
+                _ => "space_ambiguous",
+            };
+            assert_eq!(error::exit_of(&result), (expected, 3));
+            assert_eq!(journal.read_after(0).unwrap().len(), before);
+            assert!(!brief.exists());
+            assert_eq!(rec.borrow().runs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn mixed_legacy_remote_space_and_bare_terminal_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (ctx, rec) = setup(temp.path());
+        let ws = open(&ctx, None);
+        space(&rec, "existing", temp.path());
+        let first = start_in_space(&ctx, &ws, &input(temp.path()), "existing");
+        let id = TaskId::parse(first["task"].as_str().unwrap()).unwrap();
+        let journal = Journal::open(&ctx.paths).unwrap();
+        let session = journal.read_state().unwrap().tasks[&id].session.clone();
+        journal.lock().unwrap().append(&person().actor(), ctx.now(), vec![
+            (Some(ws.clone()), Some(id.clone()), Kind::TaskDormant { reason: "legacy".into() }),
+            (Some(ws), Some(id.clone()), Kind::TaskStarted {
+                terminal: "terminal-1".into(), tab: None, tab_name: "legacy".into(),
+                space: "remote/existing".into(), cwd: temp.path().into(), pid: Some(123),
+                created_ms: 0, session, resumed: false,
+            },
+        )]).unwrap();
+        rec.borrow_mut().live = true;
+        let before = journal.read_after(0).unwrap().len();
+        let brief = ctx.paths.brief(&format!("{}-followup-{}", id.as_str(), before + 1));
+        let err = task_send(&ctx, &person(), &id, "Next step").unwrap_err();
+        assert_eq!(error::exit_of(&err), ("remote_placement_unsupported", 3));
+        assert_eq!(journal.read_after(0).unwrap().len(), before);
+        assert!(!brief.exists());
+        assert!(rec.borrow().sends.is_empty());
+        assert_eq!(rec.borrow().runs.len(), 1);
+    }
+
     #[test]
     fn dormant_send_resumes_same_task_and_session() {
         let temp = tempfile::tempdir().unwrap();

@@ -118,6 +118,7 @@ current summary per workstream, so most follow-ups resolve without a scout.
 ### Mechanics *(verified unless noted)*
 
 - Terminals are started with `hc run --bg --no-parent --keep --label herdr.space=<id> --label coord.managed=1 --label coord.task=<id>`.
+  Existing spaces must be uniquely visible and local for placement or cold resume. Live sends use the recorded ownership and Core terminal destination without requiring the desktop. Federated spaces and remote delegate lifecycles are not supported: run a separate coordinator on the destination machine instead. An unavailable or ambiguous space is refused rather than launched locally. Reports, sessions, worktrees, and cleanup remain local to that coordinator.
   This does not move the person's view, also with a real omp agent. `herdr-app do space.new` and `tab.new` do, and are not used for background work.
 - The CLI calls `hc` with `HC_TERMINAL_ID` unset. Otherwise hc wraps messages in `<hc from="…" reach="hc send … when done or stuck">`, which tells the delegate to report by typing into the sender instead of through `kit-coord report`.
 - The delegate's own shell has `HC_TERMINAL_ID` set to its address, which is what `kit-coord report` uses to identify the caller.
