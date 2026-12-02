@@ -567,8 +567,13 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
         C::Stats { since, .. } => place::stats(&ctx, since.as_deref())?,
         C::Remote(_) => unreachable!("served before caller resolution"),
         C::Machines {
-            command: cli::MachinesCommand::Enroll { name, cli, data_dir },
-        } => remote::enroll(&ctx, &name, &cli, &data_dir)?,
+            command:
+                cli::MachinesCommand::Enroll {
+                    name,
+                    host_cli,
+                    host_data_dir,
+                },
+        } => remote::enroll(&ctx, &name, &host_cli, &host_data_dir)?,
     };
     Ok(Output::Json(value))
 }

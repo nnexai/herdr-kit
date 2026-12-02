@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -717,14 +717,24 @@ pub struct HelloRole {
 /// host operator already added this origin to its `delegate.json`. The key
 /// is generated here, handed to the host over the machine link addressed by
 /// its core id, and never replaced on either side.
-pub fn enroll(ctx: &Ctx, machine: &str, cli: &Path, data_dir: &Path) -> Result<Value> {
+pub fn enroll(ctx: &Ctx, machine: &str, host_cli: &Path, host_data_dir: &Path) -> Result<Value> {
     if !valid_component(machine) {
         return Err(error::refused("invalid_request", "invalid machine name"));
     }
-    if !cli.is_absolute() || !data_dir.is_absolute() {
+    let plain = |p: &Path| p.is_absolute() && !p.components().any(|c| c == Component::ParentDir);
+    if !plain(host_cli) || !plain(host_data_dir) {
         return Err(error::refused(
             "invalid_request",
-            "--cli and --data-dir must be absolute paths on the host",
+            "--host-cli and --host-data-dir must be absolute paths on the host",
+        ));
+    }
+    // A host data dir holding this coordinator's own data root is the
+    // origin's directory given by mistake; enrolling would mix the two.
+    let own = [Some(ctx.root.clone()), fs::canonicalize(&ctx.root).ok()];
+    if own.iter().flatten().any(|root| root.starts_with(host_data_dir)) {
+        return Err(error::refused(
+            "invalid_request",
+            "--host-data-dir contains this coordinator's own data directory; give the host's",
         ));
     }
     let mut machines = Machines::load(&ctx.paths)?;
@@ -758,9 +768,9 @@ pub fn enroll(ctx: &Ctx, machine: &str, cli: &Path, data_dir: &Path) -> Result<V
     let key = Key::generate()?;
     store_new_key(&path, &key)?;
     let argv = vec![
-        cli.to_string_lossy().into_owned(),
+        host_cli.to_string_lossy().into_owned(),
         "--data-dir".into(),
-        data_dir.to_string_lossy().into_owned(),
+        host_data_dir.to_string_lossy().into_owned(),
         "remote".into(),
         "accept-origin".into(),
         "--origin".into(),

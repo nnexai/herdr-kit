@@ -268,14 +268,18 @@ as a Herdr machine first (`hc machine add <machine>`).
    connected:
 
    ```sh
-   <data-dir>/bin/kit-coord machines enroll <machine> --cli /path/to/kit-coord --data-dir /path/to/data
+   <data-dir>/bin/kit-coord machines enroll <machine> --host-cli /path/to/host/kit-coord --host-data-dir /path/to/host/data
    ```
 
-   This reads the machine's core id from `hc machine ls`, generates a key in
-   `<data-dir>/coord/remote-keys/<machine>.key`, hands it to the host, which
-   stores it in `<data-dir>/coord/origin-keys/<coordinator core id>.key`, and
-   writes `<data-dir>/coord/machines.json`. Neither side ever replaces an
-   existing key; the command prints only the key's fingerprint.
+   `--host-cli` and `--host-data-dir` name the host's binary and data
+   directory; the coordinator's own data directory stays the global
+   `--data-dir`, and a host data directory equal to or containing it is
+   refused. This reads the machine's core id from `hc machine ls`, generates
+   a key in `<data-dir>/coord/remote-keys/<machine>.key`, hands it to the
+   host, which stores it in `<host data dir>/coord/origin-keys/<coordinator
+   core id>.key`, and writes `<data-dir>/coord/machines.json`. Neither side
+   ever replaces an existing key; the command prints only the key's
+   fingerprint.
 
 3. Place a task with `kit-coord task start --rung 3 --space <machine>/<space-id> …`.
    The board shows its host and whether that host is reachable.

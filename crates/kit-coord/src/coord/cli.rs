@@ -246,12 +246,13 @@ pub enum MachinesCommand {
     Enroll {
         /// The Herdr machine name, as `hc machine ls` shows it.
         name: String,
-        /// The absolute path of kit-coord on the host.
+        /// The absolute path of kit-coord on the host. Not the global
+        /// `--data-dir`, which is this coordinator's own data root.
         #[arg(long)]
-        cli: PathBuf,
+        host_cli: PathBuf,
         /// The absolute data directory kit-coord uses on the host.
         #[arg(long)]
-        data_dir: PathBuf,
+        host_data_dir: PathBuf,
     },
 }
 

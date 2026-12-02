@@ -741,8 +741,11 @@ treated as unknown, never as gone and never as local.
 
 **Enrolment.** The host operator lists the origin in the host's strict
 `coord/delegate.json` (name, `cwd_roots`, `roles`). The person then runs
-`kit-coord machines enroll <machine> --cli <host kit-coord> --data-dir <host
-data dir>` on the origin: it reads the pinned id from `hc machine ls`,
+`kit-coord machines enroll <machine> --host-cli <host kit-coord>
+--host-data-dir <host data dir>` on the origin. The key and `machines.json`
+go to the origin's own data root (the global `--data-dir`); a host data dir
+equal to or containing that root is refused as `invalid_request`. Enrolment
+reads the pinned id from `hc machine ls`,
 generates a random 32-byte key in `coord/remote-keys/<machine>.key`, hands
 it to the host's `remote accept-origin` (which requires the origin listed
 and no key yet, and stores it in `coord/origin-keys/<origin>.key`), and

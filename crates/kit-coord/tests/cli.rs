@@ -17,8 +17,8 @@ struct Harness {
 }
 /// Programs the fake `hc` script and kit-coord itself run, linked into the
 /// isolated test `PATH`.
-const TOOLS: [&str; 9] = [
-    "basename", "mkdir", "ls", "grep", "sort", "head", "cat", "rm", "git",
+const TOOLS: [&str; 11] = [
+    "basename", "mkdir", "ls", "grep", "sort", "head", "cat", "rm", "git", "base64", "tr",
 ];
 /// Agent programs the tests pretend are installed: the known harnesses and
 /// the `runner` used by test role files.
@@ -323,6 +323,78 @@ fn remote_serve_answers_with_exactly_one_json_object_on_stdout() {
     assert_eq!(reply["error"]["code"], "remote_unauthenticated");
     assert!(h.calls("hc").is_empty());
     assert!(h.journal().is_empty());
+}
+
+#[test]
+fn machines_enroll_keeps_the_key_in_the_origin_data_dir() {
+    let h = Harness::new();
+    let origin = h.root().join("data");
+    // The host data dir as the person names it: a path on the other machine.
+    let named = h.root().join("host-data");
+    let named = named.to_str().unwrap();
+    // The fake host runs the real kit-coord, rooted where that host keeps its data.
+    let host = h.root().join("host-b");
+    fs::create_dir_all(host.join("coord")).unwrap();
+    fs::write(
+        host.join("coord/delegate.json"),
+        json!({"origins": {"core-a": {"name": "origin", "cwd_roots": [h.root()], "roles": ["coord-default"]}}})
+            .to_string(),
+    )
+    .unwrap();
+    h.queue("hc", "machine", &json!([{"name": "m", "id": "core-b", "state": "connected"}]));
+    h.queue("hc", "server", &json!({"core": {"id": "core-a"}}));
+    let handler = h.root().join("fake/hc/responses/exec.sh");
+    fs::write(
+        &handler,
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift 4\n\
+             out=$('{}' --data-dir '{}' \"$@\" | base64 | tr -d '\\n')\n\
+             printf '{{\"code\":0,\"stdout\":\"%s\"}}\\n' \"$out\"\n",
+            env!("CARGO_BIN_EXE_kit-coord"),
+            host.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&handler, fs::Permissions::from_mode(0o755)).unwrap();
+    let enroll = |dir: &str| {
+        h.run(&[
+            "machines", "enroll", "m", "--host-cli", "/opt/kit/kit-coord", "--host-data-dir", dir,
+        ])
+    };
+    // The origin's own data dir, or one containing it, is refused before any call.
+    for wrong in [origin.as_path(), h.root()] {
+        let o = enroll(wrong.to_str().unwrap());
+        assert_eq!(o.status.code(), Some(3));
+        let reply: Value = serde_json::from_slice(&o.stderr).unwrap();
+        assert_eq!(reply["error"]["code"], "invalid_request");
+    }
+    assert!(h.calls("hc").is_empty());
+    assert!(!origin.join("coord/remote-keys").exists());
+
+    let o = enroll(named);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let out: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(out["core_id"], "core-b");
+    // The key and machines.json land in the origin's data dir, and the host got the same key.
+    let key_path = origin.join("coord/remote-keys/m.key");
+    let key = fs::read(&key_path).unwrap();
+    assert_eq!(key.len(), 32);
+    assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(host.join("coord/origin-keys/core-a.key")).unwrap(), key);
+    let machines: Value =
+        serde_json::from_slice(&fs::read(origin.join("coord/machines.json")).unwrap()).unwrap();
+    assert_eq!(machines["machines"]["m"]["core_id"], "core-b");
+    assert_eq!(
+        machines["machines"]["m"]["cli"],
+        json!(["/opt/kit/kit-coord", "--data-dir", named])
+    );
+    // The host path names the other machine: nothing is written there on this one.
+    assert!(!Path::new(named).exists());
+    let calls = h.calls("hc");
+    let exec = calls.lines().find(|l| l.contains("\texec\t")).unwrap();
+    assert!(exec.ends_with(&format!(
+        "\t--\t/opt/kit/kit-coord\t--data-dir\t{named}\tremote\taccept-origin\t--origin\tcore-a"
+    )));
 }
 
 #[test]
