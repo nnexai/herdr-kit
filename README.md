@@ -250,30 +250,41 @@ confirmation before interrupting a turn. The prior session remains in history.
 A coordinator can place a task into an existing Space of another Herdr
 machine. That machine, the delegate host, runs the same `kit-coord` binary
 with its own data directory; it starts no coordinator or watcher and only
-answers the coordinator's calls through `hc exec`. Add the host as a Herdr
-machine first (`hc machine add host-b`), then enrol both sides by hand.
+answers requests the coordinator signs with a key the two share. Add the host
+as a Herdr machine first (`hc machine add <machine>`).
 
-On the coordinator's machine, `<data-dir>/coord/machines.json` names the
-machine, the Herdr core id `hc machine ls --json` reports for it, and the
-delegate host's `kit-coord` there:
+1. On the delegate host, the host operator lists the coordinator in
+   `<data-dir>/coord/delegate.json` by its Herdr core id (`hc server status
+   --json` on the coordinator's machine), with the folders tasks may run in
+   and the roles they may use. Roles come from the host's own
+   `<data-dir>/coord/roles` and must be `omp` roles whose program resolves to
+   an installed native executable:
 
-```json
-{"machines":{"host-b":{"core_id":"<core id of host-b>","cli":["/path/to/kit-coord","--data-dir","/path/to/data"]}}}
-```
+   ```json
+   {"origins":{"<coordinator core id>":{"name":"<label>","cwd_roots":["/path/to/repos"],"roles":["coord-default"]}}}
+   ```
 
-On the delegate host, `<data-dir>/coord/delegate.json` names the coordinator
-by its Herdr core id (`hc server status --json` on the coordinator's machine),
-the folders tasks may run in, and the roles they may use. Roles come from the
-host's own `<data-dir>/coord/roles`; only `omp` roles are accepted:
+2. On the coordinator's machine, the person enrolls the machine while it is
+   connected:
 
-```json
-{"origins":{"<core id of the coordinator machine>":{"name":"host-a","cwd_roots":["/path/to/repos"],"roles":["coord-default"]}}}
-```
+   ```sh
+   <data-dir>/bin/kit-coord machines enroll <machine> --cli /path/to/kit-coord --data-dir /path/to/data
+   ```
 
-Check the pairing from the coordinator's machine with
-`hc exec --on host-b -- /path/to/kit-coord --data-dir /path/to/data remote hello --origin <core id> --json`.
-The coordinator then places a task with `kit-coord task start --rung 3 --space host-b/<space-id> …`;
-the board shows its host and whether that host is reachable.
+   This reads the machine's core id from `hc machine ls`, generates a key in
+   `<data-dir>/coord/remote-keys/<machine>.key`, hands it to the host, which
+   stores it in `<data-dir>/coord/origin-keys/<coordinator core id>.key`, and
+   writes `<data-dir>/coord/machines.json`. Neither side ever replaces an
+   existing key; the command prints only the key's fingerprint.
+
+3. Place a task with `kit-coord task start --rung 3 --space <machine>/<space-id> …`.
+   The board shows its host and whether that host is reachable.
+
+To unenroll, delete the machine's entry from `machines.json` and its key file
+on the coordinator's machine, and the coordinator's entry from `delegate.json`
+and its key file on the host. Key files and their directories must be owned
+by the user with modes 0600 and 0700; anything else is refused rather than
+fixed.
 
 ### Blocked delegates
 

@@ -58,8 +58,11 @@ coord/
   roles/<name>.md         this machine's roles and built-in overrides (local)
   extensions.json         this machine's helper commands for the coordinator (local, optional)
   machines.json           enrolled delegate hosts (origin, local, optional)
+  remote-keys/<machine>.key  pairing keys of enrolled hosts (origin, 0600 in 0700)
+  remote-drain/<task>.lock   serializes a remote task's drains and its close (origin)
   delegate.json           enrolled origins (delegate host, local, optional)
-  remote/<origin>/<task>/ a delegate host's prepared brief, binding and outbox
+  origin-keys/<origin>.key   pairing keys of enrolled origins (delegate host, 0600 in 0700)
+  remote/<origin>/<task>/ a delegate host's prepared brief, launch, binding, seal and outbox
 ```
 
 The journal is the only thing written by hand-off points; `state.json` is
@@ -718,106 +721,166 @@ machine runs the same `kit-coord` binary as a *delegate host*, with its own
 data root. It is inert unless an enrolled origin calls it: no coordinator,
 no watcher, no journal of the origin's work, no listener and no link back.
 
-**Trust boundary.** The origin reaches a host only through Herdr's
-authenticated machine link, as `hc exec --on <machine> -- <cli> remote <verb>
---origin <origin core id> --json`. Nothing else crosses: no network
-listener, no reverse machine link, no shared journal, no copied
-credentials. The host refuses a verb run inside a terminal
-(`remote_from_terminal`), from an origin it has not enrolled
-(`remote_not_enrolled`), and on anything but Linux (`remote_os_unsupported`).
+**Trust boundary.** The origin reaches a host only through Herdr's machine
+link, as `hc exec --on <core id> -- <cli> remote serve`, and every request is
+authenticated with a key shared by exactly that origin and that host.
+Nothing else crosses: no network listener, no reverse machine link, no shared
+journal, no copied credentials. The `HC_TERMINAL_ID` refusal
+(`remote_from_terminal`) is defence in depth only: same-UID processes on
+either machine and trusted Herdr administration are the operator's trust
+boundary.
 
-**Identity.** The origin's id is its Herdr core id (`hc server status`).
-Each side enrols the other by hand in a strict file:
-`coord/machines.json` on the origin maps a machine name to the core id it
-must report and to the host's `kit-coord` argv; `coord/delegate.json` on the
-host maps an origin id to a name, the roots tasks may run under and the
-allowlisted roles. Before any remote action the origin requires the machine
-to be enrolled, `hc machine ls` to show it connected with the pinned core
-id, and every host reply to carry that same `core.id`. Anything else is
-refused or treated as unknown, never as gone and never as local.
+**Identity and routing.** The origin's id is its Herdr core id. Every remote
+Herdr operation (exec, get, send) is addressed by the pinned core id, never
+by the machine name, so Herdr itself refuses it when another core answers
+under that name. The journal keeps the machine's display name and its core
+id; a remote terminal's address is `<core id>/<tN>`. Before any mutation the
+origin requires the machine to be enrolled, `hc machine ls` to show it
+connected with the pinned id, and its key. Anything else is refused or
+treated as unknown, never as gone and never as local.
 
-A remote agent's *incarnation* is its local terminal, pid, terminal creation
-time, process start time (`/proc/<pid>/stat`) and host boot id, plus its
-labels `coord.managed`, `coord.role=delegate`, `coord.ws`, `coord.task` and
-`coord.origin`. Creation time and labels survive a host reboot; the start
-time and boot id do not. The host records the incarnation when the origin
-binds it, the origin journals it with `task.started`, and every send, kill,
-report ingestion and release requires an exact match. A mismatch retains the
-task with a finding; nothing is sent or ended.
+**Enrolment.** The host operator lists the origin in the host's strict
+`coord/delegate.json` (name, `cwd_roots`, `roles`). The person then runs
+`kit-coord machines enroll <machine> --cli <host kit-coord> --data-dir <host
+data dir>` on the origin: it reads the pinned id from `hc machine ls`,
+generates a random 32-byte key in `coord/remote-keys/<machine>.key`, hands
+it to the host's `remote accept-origin` (which requires the origin listed
+and no key yet, and stores it in `coord/origin-keys/<origin>.key`), and
+writes the strict `coord/machines.json`. Key files are 0600 in 0700
+directories, owned by the user; another mode or owner is refused, never
+tightened, and an existing key is never replaced. A key never appears in
+argv, environment, journal, logs, errors or replies; at most its
+fingerprint (the first 8 hex digits of its SHA-256) does. Unenrolling means
+deleting the key files and the entries on both sides.
 
-**Protocol 1.** Each verb prints exactly one JSON object; a refusal is
-`{"error":{"code","message"}}` with exit 3. Replies stay under 1 MiB, except
-`blob` chunks of at most 4 MiB. Host state lives in
+**Protocol 2.** Standard input carries one header line
+`{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`
+and then exactly `body_len` body bytes; the MAC is HMAC-SHA256 over the
+header without it. Before acting the host checks, in order: the header and
+verb, the enrolled origin and its key, the MAC, that `dest` is its own core
+id, a timestamp within 300 s, an unseen nonce (a per-origin log under a
+lock), and the body. Any failure is a generic unsigned
+`remote_unauthenticated` or `remote_wrong_destination` with no effect. Every
+other reply is signed with the same key and names the destination, the verb
+and the request's nonce, which the origin checks. Replies stay under 1 MiB,
+except `blob` chunks of at most 4 MiB. Host state lives in
 `coord/remote/<origin>/<task>/` (0700/0600, atomic writes, one lock per task).
 
 | Verb | Effect |
 |---|---|
-| `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache, allowed roots. |
-| `prepare` | Checks role (allowlisted, `omp`, installed) and cwd (canonical git checkout under a root), writes the brief with the host's own CLI and result path, prepares the session, returns the launch argv. Idempotent per brief digest; another brief is `task_exists`. |
-| `bind` | Binds the prepared task to the terminal the origin started, after checking labels, owner and foreground program. A just-started terminal may not report its foreground yet: `bind` waits up to 10 s for the terminal's own process to become its foreground, and refuses a different settled program at once. Another incarnation is `binding_conflict`. |
-| `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now. |
+| `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache and whether their program is pinned, allowed roots. An origin the host cannot authenticate is not enrolled. |
+| `prepare` | Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`. |
+| `launch` | Under the task lock: runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` before replying. A recorded launch is only returned again. A terminal for the task without a record is `launch_ambiguous` and never bound. |
+| `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
 | `kill` | Ends and removes only a `bound` or `finished` agent; `replaced` is `incarnation_mismatch`. |
 | `session` | The harness session id found in the task's session directory. |
-| `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and deletion once journaled. |
-| `forget` | Removes the task's host records once its outbox is empty and its agent no longer runs. |
+| `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. |
+| `seal` | Accepts no more filings for the task (`task_sealed`) and returns the last accepted entry. |
+| `forget` | Removes the task's host records once its outbox is empty (or, sealed, discarded) and its agent no longer runs. |
 
-**Placement.** `task start --rung 3 --space <machine>/<id>` places on the
-host; rungs 1 and 2 continue a remote predecessor or workstream space on the
-same machine. The order is: pin, `hello`, the usage gate (the host's own
-usage, same rules and `--allow-exhausted`), journal `task.placed` with
-`host` and `usage`, `res.adopted` for the Space and the tab intent,
-`prepare`, `hc run --on <machine>` with the origin label, `bind`,
-`task.started`, tab rename, `session`. A `name_taken` or lost run reply
-keeps the intent: reconcile later binds the agent it finds, without a second
-run, or releases the intent once the connected host confirms nothing is
-bound. Sends and watcher nudges ask the host to `verify` immediately before
-`hc send`.
+A remote agent's *incarnation* is its local terminal, pid, terminal creation
+time, process start time and host boot id. Creation time and labels survive a
+host restart that revives the terminal; the start time and boot id do not.
+The origin journals the incarnation the host launched with `task.started` as
+the task's immutable binding; no loss or close clears it. Every send, kill,
+report ingestion and release requires an exact match; a mismatch retains the
+task with a finding and nothing is sent or ended.
+
+**Placement.** `task start --rung 3 --space <machine>/<id>`, or rung 2 into a
+remote workstream space. The order is: pin, `hello`, the usage gate (the
+host's own usage, same rules and `--allow-exhausted`), then journal
+`task.placed` with `host` and `usage`, `res.adopted` for the Space and the
+tab intent carrying the original placement (machine, core id, Space, cwd,
+role, brief digest) before any host call that acts. Then `prepare` and
+`task.remote_prepared` (canonical cwd, checkout, pinned program), `launch`,
+and `res.created` with `task.started` in one append; the tab intent is
+consumed only by that start. Finally the tab is renamed only when it holds
+exactly this terminal, and the session is recorded. A host refusal closes the
+task. A failure that may have reached the host keeps the intent: the
+watcher later repeats the idempotent `prepare` and `launch` from the
+recorded placement only, never from the workstream's current folder, and
+records the original incarnation, or `task.remote_ambiguous` when the
+launch cannot be proven ours or a host restart revived it as another
+process. Such a task is retained, never sent to, never ended, and shown to
+the person.
 
 **Reports.** On the host, `kit-coord report` and `note` from the bound agent
-write the next numbered outbox entry atomically (summary or note up to
-64 KiB, otherwise `summary_too_large`; result up to 1 MiB; attachments within
-the usual caps and a 50 MiB budget per task, otherwise a truthful reference)
-and set the terminal label `coord.outbox=<seq>` as a wake hint. The origin's
-watcher drains on that hint and on every reconcile, off its tick: it checks
-each blob's size and digest and the entry's incarnation, writes the result,
-stages attachments with the usual caps, and journals the report as the task
-with `remote:{machine,core_id,seq}` before acknowledging. The fold keeps the
-highest sequence, so a crash between the journal and the acknowledgement
-cannot ingest twice. Only a structural problem rejects an entry: an invalid
-shape, an unknown kind, another incarnation, or an entry too large for any
-drain reply (listed by the host as an `oversized` stub). A rejected entry is
-a `remote_report_rejected` finding and is acknowledged. A result that fails
-its checks is dropped with a `remote_result_rejected` finding, and a staged
-attachment that fails its transfer becomes a reference with reason
-`transfer_failed: <why>` and a `remote_attachment_rejected` finding; the
-report itself is kept. An unreachable host or a truncated reply keeps the
-entry on the host for a later drain.
+write the next numbered outbox entry atomically and set the terminal label
+`coord.outbox=<seq>` as a wake hint. Encoded caps keep every accepted entry
+within one origin journal line: a summary up to 8 KiB and a note up to
+16 KiB (`summary_too_large`), attachment labels and sources up to 1 KiB and
+the whole entry up to 32 KiB (`entry_too_large`). The result passes the same
+protected-path barrier as attachments and is capped at 1 MiB. Results,
+attachments and metadata share a 50 MiB budget per task (`outbox_full`;
+an attachment that does not fit becomes a truthful reference).
 
-**Unknown is not gone.** Machine reachability comes from `hc machine ls` and
-the machines `hc ls` omits. While a host is unreachable or reports another
-core, its tasks never go dormant, intents are never abandoned and tabs are
-never released; one `task.host` entry per episode shows the state on the
-board. Remote terminals of other origins or tasks are never adopted,
-messaged or ended, and lifecycle commands only ever consider local
-terminals.
+The origin ingests on the hint and on every reconcile, under a per-task drain
+lock: it checks each blob's size and digest and the entry against the
+task's binding, writes the result, stages attachments with the usual caps,
+and journals the report as the task with `remote:{machine,core_id,seq}`
+before acknowledging. A report filed before the agent was lost is still
+shown, once; the task stays dormant. A problem that can never go away (an
+invalid shape, an unknown kind, another incarnation, an entry no reply or
+journal line can carry, or one whose metadata is unreadable) becomes one
+`task.remote_rejected` that advances the ingested sequence and is
+acknowledged, so later entries still arrive. A result that fails its checks
+is dropped with a `remote_result_rejected` finding; a staged attachment
+that fails its transfer becomes a reference with reason
+`transfer_failed: <why>` and a `remote_attachment_rejected` finding; the
+report itself is kept. An unreachable host, a timeout or a truncated reply
+acknowledges nothing. An acknowledgement renames each entry out of the
+published outbox under the task lock before deleting it, so an interrupted
+one leaves nothing later drains list. A staged copy reads, previews and
+opens through Kit's artifacts like a local file; a reference on the host is
+refused and its source is shown as text, never as a local path.
+
+**Unknown is not gone.** The watcher never calls a host from its loop: each
+pinned core has a worker thread with a bounded queue that observes remote
+agents through `verify`, drains outboxes, recovers launches, retries host
+cleanup and looks up sessions; the loop only consumes results. A host that
+cannot be read, or answers oddly, is unknown. Only an authenticated `verify`
+on a connected, pinned host says an agent is missing, finished or replaced,
+and the task goes dormant only after a drain that started after that
+observation completed. While a host is unreachable or reports another core,
+one `task.host` entry per episode shows it on the board. Nudges wait while a
+drain is pending or running, or while the outbox hint is ahead of the
+journal, and are re-evaluated after the host confirms the agent. A later
+generic blocked report does not replace an open question on the board.
+
+**Sends.** A follow-up to a remote task records `task.send_pending`, has the
+host confirm the original agent, and records `task.sent` only once `hc send`
+succeeded. A certain failure is `task.send_failed`; an outcome that may or
+may not have reached the agent is `task.send_unconfirmed` with attention.
+Neither closes a question or blocked episode.
+
+**Close.** Closing a remote task seals its host outbox, drains everything the
+host accepted under the drain lock, and only then journals `task.closed`
+with `remote.final_seq`. An unreachable host is refused (`remote_unreachable`)
+unless the person passes `--discard-unread`; that decision is journaled, and
+the host's seal and removal are retried until it is reachable.
 
 **Release.** A remote tab is released only when its host is connected and
-pinned, the app shows this terminal in exactly one tab of the recorded Space
-(check `tab_visible`, `tab_unknown` otherwise, also when the app snapshot
-fails), the Space keeps at least one other tab (`last_tab_in_space`
-otherwise, so the person's Space never closes) and the tab holds only this
-terminal (`tab_shared` otherwise). The host kills only the bound
-incarnation, the tab closes once empty, and the host forgets the task as a
-best effort. The adopted Space is never closed.
+pinned, the app shows this terminal in the recorded tab of the recorded
+Space (`tab_unknown` otherwise, also when the snapshot fails), and the Space
+holds another terminal in any tab (`last_occupant` otherwise). The host then
+kills and removes only the bound incarnation; the app drops its pane and a
+tab it emptied by itself. Remote release never closes a tab or a Space, and
+reconcile never renames a remote tab. A host that keeps records after release
+leaves `remote_cleanup` pending, which the watcher retries. The watcher's own
+rechecks never release remote tabs; a person's command does. Residual: if
+the person ends every other terminal in that Space between the check and the
+kill, the Space closes, as it would if the agent exited itself; Herdr has no
+conditional kill.
 
-**Scope of v1.** Rung 3 into existing Spaces and its rung 1 and 2
-continuations, with `omp` roles only; `task start --on <machine>` states the
-intended machine and must agree with the space. Refused before any journal
-change: rungs 4 and 5 (`remote_rung_unsupported`), other harnesses
+**Scope of v1.** Rung 3 into existing Spaces and rung 2 after it, with `omp`
+roles only; `task start --on <machine>` states the intended machine and must
+agree with the space. Refused before any journal change: rungs 4 and 5
+(`remote_rung_unsupported`), continuing a running remote agent as a new task
+(`remote_handover_unsupported`; follow-ups use `task send`), other harnesses
 (`remote_harness_unsupported`), cold resume (`remote_resume_unsupported`),
-an unreachable host (`remote_unreachable`), a pin or core mismatch
-(`remote_identity_mismatch`), another protocol
-(`remote_version_unsupported`), an unenrolled machine
+an unpinnable program (`remote_program_unpinned`), an unreachable host
+(`remote_unreachable`), a pin or core mismatch (`remote_identity_mismatch`),
+another protocol (`remote_version_unsupported`), an unenrolled machine
 (`remote_not_enrolled`), a role the host does not allow
 (`remote_role_not_allowed`) and a folder outside its roots
 (`remote_cwd_not_allowed`). Remote worktrees, folders and new spaces are out
@@ -828,4 +891,4 @@ of scope.
 - Copilot's status reporting was missing in one of several runs; the person regards this as a known Copilot bug. A copilot task can then look permanently unstarted.
 - Private core restart was verified; real machine reboot remains unobserved.
 - Automated tests cover `agy`, `claude`, `codex` and `copilot` role parsing, flag expansion, session discovery, readiness/steering refusals and resume command generation against fake `hc`/`herdr-app` fixtures. Live end-to-end probes of `agy --conversation <id> -i <msg>` cold resume, `agy` workspace-trust inheritance in new worktrees, and mid-turn steering on `agy`/`claude` remain unverified (hence mid-turn steering is disabled for non-OMP harnesses and fails explicitly with `steering_unsupported`).
-- Remote delegates are covered by an in-process two-host simulation (the host's real verbs behind a fake `hc exec`); the two-machine run is the acceptance test. The simulation assumes `herdr-app ls` lists a remote Space, its tabs and terminals under federated ids (`<machine>/<id>`), and reads `hc machine ls --json` as a list of `{name,id,state}`, bare or under `machines`.
+- Remote delegates are covered by an in-process two-host simulation (the host's real signed verbs behind a fake `hc exec` addressed by core id); the two-machine run is the acceptance test. The simulation assumes `herdr-app ls` lists a remote Space, its tabs and terminals under machine-name ids (`<machine>/<id>`), that `hc get <core id>/<tN>` answers for that terminal, and reads `hc machine ls --json` as a list of `{name,id,state}`, bare or under `machines`.
