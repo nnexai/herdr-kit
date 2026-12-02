@@ -17,10 +17,30 @@ pub struct Captured {
 /// Run `cmd` to completion, or kill its process group after `seconds`.
 /// `what` names the program in errors. Files instead of pipes keep a verbose
 /// child from deadlocking while we wait; each stream is read back with a limit.
-pub fn run(mut cmd: Command, what: &str, seconds: u64) -> Result<Captured> {
+pub fn run(cmd: Command, what: &str, seconds: u64) -> Result<Captured> {
+    run_input(cmd, what, seconds, None)
+}
+
+/// [`run`] with `input` as the child's standard input.
+pub fn run_input(
+    mut cmd: Command,
+    what: &str,
+    seconds: u64,
+    input: Option<&[u8]>,
+) -> Result<Captured> {
+    use std::io::Write;
     let mut out = tempfile::tempfile()?;
     let mut err = tempfile::tempfile()?;
-    cmd.stdin(Stdio::null())
+    let stdin = match input {
+        Some(bytes) => {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(bytes)?;
+            file.seek(SeekFrom::Start(0))?;
+            Stdio::from(file)
+        }
+        None => Stdio::null(),
+    };
+    cmd.stdin(stdin)
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
         .process_group(0);

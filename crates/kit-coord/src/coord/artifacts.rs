@@ -229,14 +229,17 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
     s.contains("/.ssh/") || s.contains("/.gnupg/") || s.contains("/.aws/")
 }
 
-struct ValidatedLocal {
-    normalized: PathBuf,
-    canonical_file: PathBuf,
-    label: String,
-    bytes: u64,
+pub(super) struct ValidatedLocal {
+    pub normalized: PathBuf,
+    pub canonical_file: PathBuf,
+    pub label: String,
+    pub bytes: u64,
 }
 
-fn validate_local_regular_file(raw: &Path, coord_paths: &CoordPaths) -> Result<ValidatedLocal> {
+pub(super) fn validate_local_regular_file(
+    raw: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<ValidatedLocal> {
     let normalized = lexically_normalize(raw)?;
     if is_sensitive_path(&normalized, coord_paths) {
         return Err(error::refused(
@@ -289,7 +292,7 @@ fn validate_local_regular_file(raw: &Path, coord_paths: &CoordPaths) -> Result<V
     })
 }
 
-fn dir_bytes(root: &Path) -> u64 {
+pub(super) fn dir_bytes(root: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(root) else {
         return 0;
     };
@@ -311,7 +314,7 @@ fn dir_bytes(root: &Path) -> u64 {
     total
 }
 
-fn ensure_dir_private(path: &Path) -> Result<()> {
+pub(super) fn ensure_dir_private(path: &Path) -> Result<()> {
     no_links(path, SymlinkMessage::WithPath)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -385,131 +388,24 @@ pub fn stage_for_report(
         }
 
         let valid = validate_local_regular_file(raw, paths)?;
-        let kind = classify_kind(&valid.label);
-        let source_display = valid.canonical_file.to_string_lossy().into_owned();
-
-        if valid.bytes > MAX_STAGE_FILE_BYTES {
-            out.warnings.push(format!(
-                "{} exceeds 10 MiB stage limit ({} bytes); recorded as reference only",
-                valid.label, valid.bytes
-            ));
-            out.attachments.push(AttachmentRef {
-                id,
+        let source = valid.canonical_file.to_string_lossy().into_owned();
+        let (attachment, warning) = stage_one(
+            paths,
+            ws,
+            task,
+            idx - 1,
+            Source {
                 label: valid.label,
-                kind,
-                mode: AttachmentMode::Ref,
-                stored_path: None,
-                source_path: source_display,
-                bytes: Some(valid.bytes),
-                sha256_12: None,
-                reason: Some("exceeds_stage_limit".into()),
+                path: &valid.normalized,
+                display: source,
+                bytes: valid.bytes,
                 machine: None,
-            });
-            continue;
-        }
-        if ws_used.saturating_add(valid.bytes) > MAX_STAGE_WS_BYTES
-            || total_used.saturating_add(valid.bytes) > MAX_STAGE_TOTAL_BYTES
-        {
-            out.warnings.push(format!(
-                "{} exceeds staging storage budget; recorded as reference only",
-                valid.label
-            ));
-            out.attachments.push(AttachmentRef {
-                id,
-                label: valid.label,
-                kind,
-                mode: AttachmentMode::Ref,
-                stored_path: None,
-                source_path: source_display,
-                bytes: Some(valid.bytes),
-                sha256_12: None,
-                reason: Some("budget_exceeded".into()),
-                machine: None,
-            });
-            continue;
-        }
-
-        let task_dir = paths.artifacts_task(ws, task);
-        ensure_dir_private(&paths.artifacts)?;
-        ensure_dir_private(&paths.artifacts_ws(ws))?;
-        ensure_dir_private(&task_dir)?;
-
-        let clean = sanitize_filename(&valid.label);
-        let file_name = format!("a{}-{clean}", idx - 1);
-        let target = task_dir.join(&file_name);
-        no_links(&target, SymlinkMessage::WithPath)?;
-
-        let mut src = File::open(&valid.normalized)?;
-        // Verify fd is still a regular file and copy bounded bytes while hashing.
-        ensure!(
-            src.metadata()?.file_type().is_file(),
-            "attachment source is not a regular file"
-        );
-        let mut tmp = tempfile::NamedTempFile::new_in(&task_dir)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 32 * 1024];
-        let mut copied = 0u64;
-        let mut overflowed = false;
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            copied = copied.saturating_add(n as u64);
-            if copied > MAX_STAGE_FILE_BYTES
-                || ws_used.saturating_add(copied) > MAX_STAGE_WS_BYTES
-                || total_used.saturating_add(copied) > MAX_STAGE_TOTAL_BYTES
-            {
-                overflowed = true;
-                break;
-            }
-            hasher.update(&buf[..n]);
-            tmp.write_all(&buf[..n])?;
-        }
-        if overflowed {
-            drop(tmp);
-            out.warnings.push(format!(
-                "{} grew past staging limit while copying; recorded as reference only",
-                valid.label
-            ));
-            out.attachments.push(AttachmentRef {
-                id,
-                label: valid.label,
-                kind,
-                mode: AttachmentMode::Ref,
-                stored_path: None,
-                source_path: source_display,
-                bytes: Some(copied),
-                sha256_12: None,
-                reason: Some("exceeds_stage_limit".into()),
-                machine: None,
-            });
-            continue;
-        }
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&target).map_err(|e| e.error)?;
-        File::open(&task_dir)?.sync_all()?;
-
-        let digest = hasher.finalize();
-        let sha256_12: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
-        ws_used = ws_used.saturating_add(copied);
-        total_used = total_used.saturating_add(copied);
-
-        let stored_rel = format!("{}/{}/{}", ws.as_str(), task.as_str(), file_name);
-        out.attachments.push(AttachmentRef {
-            id,
-            label: valid.label,
-            kind,
-            mode: AttachmentMode::Staged,
-            stored_path: Some(stored_rel),
-            source_path: source_display,
-            bytes: Some(copied),
-            sha256_12: Some(sha256_12),
-            reason: None,
-            machine: None,
-        });
+            },
+            &mut ws_used,
+            &mut total_used,
+        )?;
+        out.attachments.push(attachment);
+        out.warnings.extend(warning);
     }
 
     for raw in attach_ref {
@@ -558,6 +454,153 @@ pub fn stage_for_report(
     }
 
     Ok(out)
+}
+
+/// A file to stage: its label, where to read it, what to record as its
+/// source, its expected size, and the machine it came from.
+pub(super) struct Source<'a> {
+    pub label: String,
+    pub path: &'a Path,
+    pub display: String,
+    pub bytes: u64,
+    pub machine: Option<String>,
+}
+
+/// Copy `src` into a new private file `target` while hashing it, stopping once
+/// more than `limit` bytes were read. Returns the size and full SHA-256, or
+/// the bytes read when the limit was exceeded (nothing is left behind then).
+pub(super) fn copy_capped(
+    src: &Path,
+    target: &Path,
+    limit: u64,
+) -> Result<std::result::Result<(u64, String), u64>> {
+    let dir = target.parent().context("staging target has no parent")?;
+    no_links(target, SymlinkMessage::WithPath)?;
+    let mut file = File::open(src)?;
+    ensure!(
+        file.metadata()?.file_type().is_file(),
+        "attachment source is not a regular file"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > limit {
+            return Ok(Err(copied));
+        }
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
+    }
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    File::open(dir)?.sync_all()?;
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Ok((copied, digest)))
+}
+
+/// Stage one file as attachment `a<index>` of `task` within the per-file,
+/// workstream and total budgets, or record a truthful reference with the
+/// reason it was not copied.
+pub(super) fn stage_one(
+    paths: &CoordPaths,
+    ws: &WsId,
+    task: &TaskId,
+    index: usize,
+    source: Source<'_>,
+    ws_used: &mut u64,
+    total_used: &mut u64,
+) -> Result<(AttachmentRef, Option<String>)> {
+    let id = format!("{}-a{index}", task.as_str());
+    let kind = classify_kind(&source.label);
+    let reference = |bytes: u64, reason: &str| AttachmentRef {
+        id: id.clone(),
+        label: source.label.clone(),
+        kind,
+        mode: AttachmentMode::Ref,
+        stored_path: None,
+        source_path: source.display.clone(),
+        bytes: Some(bytes),
+        sha256_12: None,
+        reason: Some(reason.into()),
+        machine: source.machine.clone(),
+    };
+    if source.bytes > MAX_STAGE_FILE_BYTES {
+        let warning = format!(
+            "{} exceeds 10 MiB stage limit ({} bytes); recorded as reference only",
+            source.label, source.bytes
+        );
+        return Ok((reference(source.bytes, "exceeds_stage_limit"), Some(warning)));
+    }
+    if ws_used.saturating_add(source.bytes) > MAX_STAGE_WS_BYTES
+        || total_used.saturating_add(source.bytes) > MAX_STAGE_TOTAL_BYTES
+    {
+        let warning = format!(
+            "{} exceeds staging storage budget; recorded as reference only",
+            source.label
+        );
+        return Ok((reference(source.bytes, "budget_exceeded"), Some(warning)));
+    }
+    let task_dir = paths.artifacts_task(ws, task);
+    ensure_dir_private(&paths.artifacts)?;
+    ensure_dir_private(&paths.artifacts_ws(ws))?;
+    ensure_dir_private(&task_dir)?;
+    let file_name = format!("a{index}-{}", sanitize_filename(&source.label));
+    let limit = MAX_STAGE_FILE_BYTES
+        .min(MAX_STAGE_WS_BYTES.saturating_sub(*ws_used))
+        .min(MAX_STAGE_TOTAL_BYTES.saturating_sub(*total_used));
+    let (copied, digest) = match copy_capped(source.path, &task_dir.join(&file_name), limit)? {
+        Ok(done) => done,
+        Err(read) => {
+            let warning = format!(
+                "{} grew past staging limit while copying; recorded as reference only",
+                source.label
+            );
+            return Ok((reference(read, "exceeds_stage_limit"), Some(warning)));
+        }
+    };
+    *ws_used = ws_used.saturating_add(copied);
+    *total_used = total_used.saturating_add(copied);
+    Ok((
+        AttachmentRef {
+            id,
+            label: source.label,
+            kind,
+            mode: AttachmentMode::Staged,
+            stored_path: Some(format!("{}/{}/{}", ws.as_str(), task.as_str(), file_name)),
+            source_path: source.display,
+            bytes: Some(copied),
+            sha256_12: Some(digest[..12].to_owned()),
+            reason: None,
+            machine: source.machine,
+        },
+        None,
+    ))
+}
+
+/// Stage a file fetched from a remote host as attachment `a<index>`.
+pub(super) fn stage_fetched(
+    paths: &CoordPaths,
+    ws: &WsId,
+    task: &TaskId,
+    index: usize,
+    source: Source<'_>,
+) -> Result<(AttachmentRef, Option<String>)> {
+    paths.ensure()?;
+    let mut ws_used = dir_bytes(&paths.artifacts_ws(ws));
+    let mut total_used = dir_bytes(&paths.artifacts);
+    stage_one(paths, ws, task, index, source, &mut ws_used, &mut total_used)
 }
 
 #[derive(Clone, Debug)]
@@ -1054,7 +1097,7 @@ pub fn detect_raster_dimensions(bytes: &[u8]) -> Option<RasterInfo> {
     None
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(super) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -1084,6 +1127,45 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Strict standard base64 with padding; `None` for any malformed input.
+pub(super) fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let chunks = bytes.len() / 4;
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let pad = chunk.iter().rev().take_while(|c| **c == b'=').count();
+        if pad > 2 || (pad > 0 && i + 1 != chunks) {
+            return None;
+        }
+        let mut triple = 0u32;
+        for c in &chunk[..4 - pad] {
+            triple = (triple << 6) | value(*c)?;
+        }
+        triple <<= 6 * pad as u32;
+        out.push((triple >> 16) as u8);
+        if pad < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
 }
 
 pub fn preview_image(ctx: &Ctx, id: &str, inline_bytes: bool) -> Result<Value> {
@@ -1719,6 +1801,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 10,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (
@@ -1734,6 +1818,7 @@ mod tests {
                             created_ms: 1,
                             session: None,
                             resumed: false,
+                            remote: None,
                         },
                     ),
                     (

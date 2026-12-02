@@ -49,6 +49,11 @@ pub fn main_checkout(dir: &Path) -> Result<PathBuf> {
     );
     Ok(p.parent().context("missing checkout parent")?.to_path_buf())
 }
+/// The work tree root containing `dir`, failing when it is not a git checkout.
+pub fn toplevel(dir: &Path) -> Result<PathBuf> {
+    let out = checked(dir, &args(&["rev-parse", "--show-toplevel"]), 30)?;
+    Ok(PathBuf::from(out.trim_end_matches('\n')))
+}
 /// Canonicalized `(git_common_dir, toplevel)` for a git work tree directory.
 /// Rejects bare repositories, `.git` directories, and non-git folders.
 fn worktree_identity(dir: &Path) -> Result<(PathBuf, PathBuf)> {
