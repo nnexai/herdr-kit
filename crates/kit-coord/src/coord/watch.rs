@@ -8,7 +8,28 @@ use std::{fs::OpenOptions, io, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// A remote agent the host must confirm as the bound incarnation before a send.
-type Confirm = Option<(super::remote::Host, super::state::Task)>;
+pub(super) type Confirm = Option<(super::remote::Host, super::state::Task)>;
+
+/// How a watcher send to `terminal` must be confirmed, or `None` to skip it.
+/// A qualified address is sent to only for a task pinned to that machine, and
+/// only once its host confirms the agent right before the send.
+pub(super) fn send_confirmation(
+    ctx: &super::Ctx,
+    task: Option<&super::state::Task>,
+    terminal: &str,
+) -> Option<Confirm> {
+    let pinned = task.and_then(|t| t.host.as_ref().map(|h| (t, h)));
+    match (super::remote::machine_of(terminal), pinned) {
+        (None, None) => Some(None),
+        (Some(machine), Some((t, pinned))) if pinned.machine == machine => {
+            match super::remote::Host::pin(ctx, &pinned.machine) {
+                Ok(host) if host.core_id == pinned.core_id => Some(Some((host, t.clone()))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 
 struct PendingSend {
     _guard: std::fs::File,
@@ -473,18 +494,9 @@ impl Core {
                     if !self.wanted(lock.state(), cfg, ctx.now(), &key) {
                         continue;
                     }
-                    // A remote agent is confirmed by its host right before the send.
-                    let confirm = match task.as_ref().and_then(|id| lock.state().tasks.get(id)) {
-                        Some(t) if t.host.is_some() => {
-                            let pinned = t.host.as_ref().expect("remote task");
-                            match super::remote::Host::pin(ctx, &pinned.machine) {
-                                Ok(host) if host.core_id == pinned.core_id => {
-                                    Some((host, t.clone()))
-                                }
-                                _ => continue,
-                            }
-                        }
-                        _ => None,
+                    let t = task.as_ref().and_then(|id| lock.state().tasks.get(id));
+                    let Some(confirm) = send_confirmation(ctx, t, &terminal) else {
+                        continue;
                     };
                     let command = ctx.hc.send_command(&terminal, &text);
                     self.pending.insert(

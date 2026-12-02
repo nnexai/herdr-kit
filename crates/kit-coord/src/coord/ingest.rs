@@ -64,12 +64,18 @@ struct Entry {
     attachments: Vec<Attachment>,
 }
 
-/// What an entry turned out to be once fetched.
+/// What an entry turned out to be once fetched. Only a structural problem
+/// (shape, kind, incarnation, size) rejects an entry; a failed result or
+/// attachment transfer keeps the report without it.
 enum Fetched {
     Valid {
         entry: Entry,
         result: Option<Vec<u8>>,
         files: tempfile::TempDir,
+        /// Why the result was dropped.
+        result_failed: Option<String>,
+        /// Staged attachments that could not be transferred, by entry index.
+        failed: std::collections::BTreeMap<usize, String>,
     },
     Rejected {
         seq: u64,
@@ -142,6 +148,12 @@ fn fetch_entry(
 ) -> Result<Fetched> {
     let seq = value["seq"].as_u64().unwrap_or(0);
     let reject = |reason: String| Ok(Fetched::Rejected { seq, reason });
+    if value["kind"] == "oversized" {
+        return reject(format!(
+            "the entry's {} bytes exceed the drain reply limit",
+            value["size"].as_u64().unwrap_or(0)
+        ));
+    }
     let entry: Entry = match serde_json::from_value(value) {
         Ok(entry) => entry,
         Err(e) => return reject(format!("invalid entry: {e}")),
@@ -155,28 +167,30 @@ fn fetch_entry(
     ) {
         return reject(format!("unknown kind {}", entry.kind));
     }
-    let result = match &entry.result {
+    let (result, result_failed) = match &entry.result {
         Some(item) => {
             let mut bytes = Vec::new();
-            if let Err(reason) = fetch(host, task, seq, "result", item, MAX_RESULT, &mut bytes)? {
-                return reject(reason);
+            match fetch(host, task, seq, "result", item, MAX_RESULT, &mut bytes)? {
+                Ok(()) => (Some(bytes), None),
+                Err(reason) => (None, Some(reason)),
             }
-            Some(bytes)
         }
-        None => None,
+        None => (None, None),
     };
     paths.ensure()?;
     let files = tempfile::Builder::new()
         .prefix(".ingest-")
         .tempdir_in(&paths.dir)?;
+    let mut failed = std::collections::BTreeMap::new();
     for a in entry.attachments.iter().filter(|a| a.mode == "staged") {
         let (Some(size), Some(sha256)) = (a.size, a.sha256.clone()) else {
-            return reject(format!("staged attachment {} has no digest", a.index));
+            failed.insert(a.index, "no size or digest".to_owned());
+            continue;
         };
         let item = format!("a{}", a.index);
         let mut file = std::fs::File::create(files.path().join(&item))?;
         let want = Item { size, sha256 };
-        if let Err(reason) = fetch(
+        match fetch(
             host,
             task,
             seq,
@@ -185,14 +199,18 @@ fn fetch_entry(
             artifacts::MAX_STAGE_FILE_BYTES,
             &mut file,
         )? {
-            return reject(reason);
+            Ok(()) => file.sync_all()?,
+            Err(reason) => {
+                failed.insert(a.index, reason);
+            }
         }
-        file.sync_all()?;
     }
     Ok(Fetched::Valid {
         entry,
         result,
         files,
+        result_failed,
+        failed,
     })
 }
 
@@ -210,7 +228,7 @@ fn record(
         return Ok(());
     };
     let (ws, next_index, ingested) = (t.ws.clone(), t.attachments.len() + 1, t.remote_seq);
-    let (entry, result, files) = match fetched {
+    let (entry, result, files, result_failed, failed) = match fetched {
         Fetched::Rejected { seq, reason } => {
             if seq > ingested {
                 lock.append(
@@ -236,7 +254,9 @@ fn record(
             entry,
             result,
             files,
-        } => (entry, result, files),
+            result_failed,
+            failed,
+        } => (entry, result, files, result_failed, failed),
     };
     if entry.seq <= ingested {
         return Ok(());
@@ -247,10 +267,34 @@ fn record(
         seq: entry.seq,
     });
     let mut attachments = Vec::new();
+    let mut findings = Vec::new();
+    let finding = |code: &str, summary: String| {
+        (
+            Some(ws.clone()),
+            Some(task.clone()),
+            Kind::ReconcileFinding {
+                code: code.into(),
+                summary,
+            },
+        )
+    };
     for (offset, a) in entry.attachments.iter().enumerate() {
         let index = next_index + offset;
         let source = a.source.clone().unwrap_or_else(|| a.label.clone());
-        if a.mode == "staged" {
+        let transfer = failed.get(&a.index);
+        if let Some(why) = transfer {
+            findings.push(finding(
+                "remote_attachment_rejected",
+                format!(
+                    "Attachment {} of outbox entry {} of {} from {} kept as a reference: {why}",
+                    a.label,
+                    entry.seq,
+                    task.as_str(),
+                    host.machine
+                ),
+            ));
+        }
+        if a.mode == "staged" && transfer.is_none() {
             let (staged, _) = artifacts::stage_fetched(
                 paths,
                 &ws,
@@ -266,6 +310,10 @@ fn record(
             )?;
             attachments.push(staged);
         } else {
+            let reason = match transfer {
+                Some(why) => format!("transfer_failed: {why}"),
+                None => a.reason.clone().unwrap_or_else(|| "remote_host".into()),
+            };
             attachments.push(AttachmentRef {
                 id: format!("{}-a{index}", task.as_str()),
                 label: a.label.clone(),
@@ -275,10 +323,21 @@ fn record(
                 source_path: source,
                 bytes: a.size,
                 sha256_12: None,
-                reason: Some(a.reason.clone().unwrap_or_else(|| "remote_host".into())),
+                reason: Some(reason),
                 machine: Some(host.machine.clone()),
             });
         }
+    }
+    if let Some(why) = result_failed {
+        findings.push(finding(
+            "remote_result_rejected",
+            format!(
+                "The result of outbox entry {} of {} from {} was dropped: {why}",
+                entry.seq,
+                task.as_str(),
+                host.machine
+            ),
+        ));
     }
     let result_path = match result {
         Some(bytes) => {
@@ -316,6 +375,10 @@ fn record(
         now,
         vec![(Some(ws), Some(task.clone()), kind)],
     )?;
+    // The report is journaled first: a crash here loses only the warnings.
+    if !findings.is_empty() {
+        lock.append(&Actor::Watcher, now, findings)?;
+    }
     Ok(())
 }
 
@@ -340,6 +403,7 @@ pub fn drain(
         args.extend(["--after".into(), "0".into()]);
         let drained: Drained = host.call_as("drain", &args, None)?;
         if drained.entries.is_empty() {
+            anyhow::ensure!(!drained.more, "host listed no entries but more to come");
             return Ok(seen);
         }
         seen += drained.entries.len();

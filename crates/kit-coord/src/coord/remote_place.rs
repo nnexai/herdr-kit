@@ -693,10 +693,26 @@ fn handover(
     )?;
     drop(l);
     let labels = [("coord.task", id.as_str()), ("coord.ws", ws.as_str())];
+    // The host binds the agent afresh right before the send; it must still be
+    // the predecessor's journaled incarnation.
     let delivered = ctx
         .hc
         .label(&term.address, &labels)
-        .and_then(|()| bind(host, &id, &term).map(drop))
+        .and_then(|()| bind(host, &id, &term))
+        .and_then(|inc| {
+            if remote::journaled(p).as_ref() == Some(&inc) {
+                Ok(())
+            } else {
+                Err(refuse(
+                    "incarnation_mismatch",
+                    format!(
+                        "the agent of {} on {} is not the one started",
+                        p.id.as_str(),
+                        host.machine
+                    ),
+                ))
+            }
+        })
         .and_then(|()| ctx.hc.send(&term.address, &text).map(drop));
     if let Err(e) = delivered {
         let attention = Kind::TaskAttention {

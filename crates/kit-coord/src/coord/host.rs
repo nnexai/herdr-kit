@@ -28,6 +28,8 @@ use super::{Ctx, brief, error, git, ids, launch};
 
 /// The largest brief or result a host accepts.
 const MAX_TEXT: u64 = 1024 * 1024;
+/// A report summary or note travels inline in the outbox entry.
+const MAX_SUMMARY: usize = 64 * 1024;
 /// The bytes one task's outbox may hold.
 const MAX_OUTBOX_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -695,9 +697,15 @@ fn drain(s: &Served<'_>, task: &TaskId, after: u64) -> Result<Value> {
     let mut size = 0usize;
     let mut more = false;
     for seq in s.outbox_entries(task)?.into_iter().filter(|seq| *seq > after) {
-        let entry: Value = read_json(&outbox.join(seq.to_string()).join("entry.json"))?
+        let mut entry: Value = read_json(&outbox.join(seq.to_string()).join("entry.json"))?
             .context("outbox entry without metadata")?;
-        let bytes = serde_json::to_vec(&entry)?.len() + 1;
+        let mut bytes = serde_json::to_vec(&entry)?.len() + 1;
+        if entries.is_empty() && bytes > MAX_REPLY - 4096 {
+            // An entry no reply can carry is listed as a stub the origin rejects
+            // and acknowledges, so it never stalls the outbox.
+            entry = json!({ "seq": seq, "kind": "oversized", "size": bytes - 1 });
+            bytes = serde_json::to_vec(&entry)?.len() + 1;
+        }
         if size + bytes > MAX_REPLY - 4096 {
             more = true;
             break;
@@ -835,6 +843,16 @@ pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
     let s = Served::new(ctx, origin)?;
     let _lock = s.lock(task)?;
     let (_, binding) = bound(&s, task)?;
+    let text = match &filing {
+        Filing::Note(text) => text,
+        Filing::Report { summary, .. } => summary,
+    };
+    if text.len() > MAX_SUMMARY {
+        return Err(refuse(
+            "summary_too_large",
+            format!("the summary or note exceeds {MAX_SUMMARY} bytes"),
+        ));
+    }
     let outbox = s.outbox(task);
     ensure_dir_private(&outbox)?;
     let used = artifacts::dir_bytes(&outbox);

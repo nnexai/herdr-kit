@@ -55,6 +55,8 @@ struct World {
     tamper: Option<Tamper>,
     fail_once: Vec<String>,
     truncate: Option<String>,
+    /// The origin's `herdr-app ls` fails.
+    app_down: bool,
     pid: u32,
 }
 type Shared = Arc<Mutex<World>>;
@@ -360,8 +362,10 @@ impl Hc for OriginHc {
 struct SimApp(Shared);
 impl App for SimApp {
     fn ls(&self) -> Result<AppSnapshot> {
+        let w = self.0.lock().unwrap();
+        anyhow::ensure!(!w.app_down, "herdr-app is not running");
         Ok(AppSnapshot {
-            spaces: self.0.lock().unwrap().spaces.clone(),
+            spaces: w.spaces.clone(),
         })
     }
     fn command(&self, name: &str, args: Value) -> Result<Value> {
@@ -497,6 +501,7 @@ impl Env {
             tamper: None,
             fail_once: Vec::new(),
             truncate: None,
+            app_down: false,
             pid: std::process::id(),
         };
         Env {
@@ -1651,4 +1656,209 @@ async fn watcher_drains_on_the_outbox_hint_and_confirms_remote_nudges_with_the_h
     let w = env.w();
     assert!(w.execs.iter().any(|v| v == "drain"));
     assert!(w.execs.iter().any(|v| v == "verify"));
+}
+
+/// Review 1, fix 1: an entry too large for any drain reply is rejected and
+/// acknowledged, so the reports after it still arrive; new summaries are capped.
+#[test]
+fn an_oversized_outbox_entry_is_rejected_and_never_stalls_later_reports() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    let long = "x".repeat(64 * 1024 + 1);
+    let hctx = env.host();
+    let term = env.w().terms["t1"].clone();
+    let caller = host::recognize(&hctx, "t1", &term).unwrap();
+    let err = host::file(&hctx, &caller, done(&long)).unwrap_err();
+    assert_eq!(code(&err), "summary_too_large");
+    let err = host::file(&hctx, &caller, Filing::Note(&long)).unwrap_err();
+    assert_eq!(code(&err), "summary_too_large");
+    assert!(!env.host_dir(&task).join("outbox").join("1").exists());
+    // An entry written before the cap, too large for any reply.
+    env.report(&task, Filing::Note("first"));
+    let entry = env.host_dir(&task).join("outbox/1/entry.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+    value["text"] = json!("x".repeat(1_100_000));
+    std::fs::write(&entry, serde_json::to_vec(&value).unwrap()).unwrap();
+    env.report(&task, done("second"));
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    assert!(kinds_of(&ctx, "task.note").is_empty());
+    let rejected: Vec<_> = kinds_of(&ctx, "reconcile.finding")
+        .into_iter()
+        .filter(|e| e.data["code"] == "remote_report_rejected")
+        .collect();
+    assert_eq!(rejected.len(), 1);
+    assert!(rejected[0].data["summary"].as_str().unwrap().contains("entry 1 "));
+    let reports = kinds_of(&ctx, "task.reported");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].data["summary"], "second");
+    assert_eq!(env.outbox_len(&task), 0);
+}
+
+/// Review 1, fix 2: a failed result or attachment transfer keeps the report;
+/// a transport failure keeps the entry on the host for a later drain.
+#[test]
+fn a_failed_transfer_keeps_the_report_and_a_lost_host_keeps_the_entry() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    let result = env.repo.join("result.md");
+    std::fs::write(&result, "Long result").unwrap();
+    let shot = env.repo.join("shot.png");
+    std::fs::write(&shot, b"png").unwrap();
+    let attach = [shot];
+    let filing = || Filing::Report {
+        outcome: cli::ReportKind::Question,
+        summary: "which API?",
+        result: Some(&result),
+        attach: &attach,
+        attach_ref: &[],
+    };
+    env.report(&task, filing());
+    let host = env.pinned(&ctx);
+    // Transport failure mid-transfer: nothing journaled, nothing acknowledged.
+    env.w().fail_once.push("blob".into());
+    assert!(ingest::drain(&host, &ctx.paths, &task, &|| NOW).is_err());
+    assert!(kinds_of(&ctx, "task.reported").is_empty());
+    assert_eq!(env.outbox_len(&task), 1);
+    // Every blob now fails its digest check: the question still arrives.
+    env.w().tamper = Some(Box::new(|verb, v| {
+        if verb == "blob" {
+            v["sha256"] = json!("0".repeat(64));
+        }
+    }));
+    ingest::drain(&host, &ctx.paths, &task, &|| NOW).unwrap();
+    let reports = kinds_of(&ctx, "task.reported");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].data["summary"], "which API?");
+    assert_eq!(reports[0].data["outcome"], "question");
+    assert!(reports[0].data["result"].is_null());
+    assert!(!ctx.paths.result(&task).exists());
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    let att = &state.tasks[&task].attachments[0];
+    assert_eq!(att.mode, AttachmentMode::Ref);
+    assert_eq!(att.machine.as_deref(), Some(MACHINE));
+    assert!(
+        att.reason
+            .as_deref()
+            .unwrap()
+            .starts_with("transfer_failed: "),
+        "{att:?}"
+    );
+    let codes: Vec<_> = kinds_of(&ctx, "reconcile.finding")
+        .into_iter()
+        .map(|e| e.data["code"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(codes, ["remote_attachment_rejected", "remote_result_rejected"]);
+    assert_eq!(env.outbox_len(&task), 0);
+}
+
+/// Review 1, fix 3: release never acts on a tab it cannot see exactly once.
+#[test]
+fn release_retains_a_remote_tab_it_cannot_see() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (ws, task) = env.started(&ctx);
+    env.report(&task, done("finished"));
+    let j = ctx.journal().unwrap();
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    let retained = |checks: &[super::kinds::Check]| {
+        assert!(checks.iter().any(|c| c.name == "tab_visible" && !c.ok), "{checks:?}");
+        let state = j.read_state().unwrap();
+        let rec = state.resources.iter().find(|r| r.r.name == "host-b/t1").unwrap();
+        assert!(!rec.released);
+        assert!(!rec.last_checks["tab_visible"].0);
+    };
+    // The snapshot no longer shows our terminal in the recorded space.
+    let ours = env.w().spaces[0].tabs.remove(1);
+    retained(&release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap());
+    // Our terminal appears in two tabs.
+    let mut twin = ours.clone();
+    twin.id = format!("{MACHINE}/tab-twin");
+    env.w().spaces[0].tabs.extend([ours, twin]);
+    retained(&release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap());
+    env.w().spaces[0].tabs.pop();
+    // The app snapshot fails.
+    env.w().app_down = true;
+    retained(&release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap());
+    // Closing the workstream retains it for the same reason.
+    j.lock()
+        .unwrap()
+        .append(
+            &person().actor(),
+            NOW,
+            vec![(
+                Some(ws.clone()),
+                None,
+                Kind::WsClosed {
+                    summary: "done".into(),
+                    outcome: None,
+                },
+            )],
+        )
+        .unwrap();
+    let outcome =
+        release::release_ws(&ctx, &j, &person().actor(), &ws, release::Mode::Command).unwrap();
+    assert_eq!(outcome.retained.unwrap().reason_code, "tab_unknown");
+    let w = env.w();
+    assert!(w.host_calls.iter().all(|c| !c.starts_with("kill")));
+    assert!(!w.execs.iter().any(|v| v == "kill" || v.starts_with("app tab.close")));
+    assert!(w.terms.contains_key("t1"));
+}
+
+/// Review 1, fix 4: a qualified address is never sent to without a pinned
+/// host that confirms the agent.
+#[test]
+fn qualified_addresses_get_no_unconfirmed_sends() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (ws, first) = env.started(&ctx);
+    let t = ctx.journal().unwrap().read_state().unwrap().tasks[&first].clone();
+    let confirm = super::watch::send_confirmation;
+    assert!(matches!(confirm(&ctx, Some(&t), "host-b/t1"), Some(Some(_))));
+    assert!(matches!(confirm(&ctx, None, "t5"), Some(None)));
+    assert!(confirm(&ctx, None, "host-b/t1").is_none());
+    assert!(confirm(&ctx, Some(&t), "host-c/t1").is_none());
+    assert!(confirm(&ctx, Some(&t), "t1").is_none());
+    let mut local = t.clone();
+    local.host = None;
+    assert!(confirm(&ctx, Some(&local), "host-b/t1").is_none());
+    env.w().machine_id = "core-other".into();
+    assert!(confirm(&ctx, Some(&t), "host-b/t1").is_none());
+    env.w().machine_id = CORE_B.into();
+
+    // A rung-1 handover whose agent the host now binds as another process.
+    ctx.journal()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .append(
+            &person().actor(),
+            NOW,
+            vec![(
+                Some(ws.clone()),
+                Some(first.clone()),
+                Kind::TaskSession {
+                    session: super::kinds::SessionRef {
+                        mode: super::kinds::SessionMode::Dir,
+                        id: Some("s1".into()),
+                        dir: None,
+                    },
+                },
+            )],
+        )
+        .unwrap();
+    env.w().tamper = Some(Box::new(|verb, v| {
+        if verb == "bind" {
+            v["incarnation"]["starttime"] = json!(1);
+        }
+    }));
+    let mut a = env.args(&ws, "coord-default");
+    a.rung = 1;
+    a.space = None;
+    a.rejected.clear();
+    a.session_of = Some(first.as_str().into());
+    let err = place::task_start(&ctx, &person(), &a).unwrap_err();
+    assert_eq!(code(&err), "incarnation_mismatch");
+    assert!(env.w().sends.is_empty());
 }

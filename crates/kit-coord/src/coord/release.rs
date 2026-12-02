@@ -331,6 +331,7 @@ fn reason_name(name: &str) -> &str {
         "not_last_tab" => "last_tab_in_space",
         "own_tab_only" => "tab_shared",
         "bound_incarnation" => "incarnation_mismatch",
+        "tab_visible" => "tab_unknown",
         _ => name,
     }
 }
@@ -480,28 +481,31 @@ fn tab_checks(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec<Check>>
         return Ok(vec![check("host_pinned", false, Some(format!("{e:#}")))]);
     }
     let mut checks = check_tab(ctx, state, rec)?;
+    // Our terminal must sit in exactly one tab of the recorded space; a tab we
+    // cannot see (or a failed snapshot) is never released blind.
     let space = ctx
         .app
         .ls()
         .ok()
         .and_then(|app| app.space(rec.r.space.as_deref().unwrap_or_default()).cloned());
-    let mine = space.as_ref().and_then(|s| {
-        s.tabs
-            .iter()
-            .find(|t| t.terminals.iter().any(|p| p.terminal == rec.r.name))
+    let mut holders = space.iter().flat_map(|s| &s.tabs).filter(|t| {
+        t.terminals.iter().any(|p| p.terminal == rec.r.name)
     });
+    let mine = match (holders.next(), holders.next()) {
+        (Some(tab), None) => Some(tab),
+        _ => None,
+    };
     checks.push(check("host_pinned", true, None));
+    checks.push(check("tab_visible", mine.is_some(), None));
     checks.push(check(
         "not_last_tab",
-        space
-            .as_ref()
-            .is_some_and(|s| s.tabs.iter().any(|t| Some(&t.id) != mine.map(|m| &m.id))),
+        mine.zip(space.as_ref())
+            .is_some_and(|(m, s)| s.tabs.iter().any(|t| t.id != m.id)),
         None,
     ));
     checks.push(check(
         "own_tab_only",
-        space.is_some()
-            && mine.is_none_or(|t| t.terminals.iter().all(|p| p.terminal == rec.r.name)),
+        mine.is_some_and(|t| t.terminals.iter().all(|p| p.terminal == rec.r.name)),
         None,
     ));
     Ok(checks)
