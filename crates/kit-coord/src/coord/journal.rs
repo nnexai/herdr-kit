@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use fs2::FileExt;
 use kit_core::paths::{SymlinkMessage, no_links};
 use serde_json::Value;
@@ -17,7 +17,16 @@ use super::kinds::{Actor, Entry, FORMAT, Kind};
 use super::paths::CoordPaths;
 use super::state::{FOLD_VERSION, State};
 
-const MAX_LINE: usize = 64 * 1024;
+pub const MAX_LINE: usize = 64 * 1024;
+/// A journal entry longer than one line may be; it can never be appended.
+#[derive(Debug)]
+pub struct EntryTooLarge;
+impl std::fmt::Display for EntryTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "journal entry exceeds {} KiB", MAX_LINE / 1024)
+    }
+}
+impl std::error::Error for EntryTooLarge {}
 #[cfg(test)]
 thread_local! { static JOURNAL_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 pub struct Journal {
@@ -274,7 +283,9 @@ impl Locked<'_> {
             };
             let mut line = serde_json::to_vec(&entry)?;
             line.push(b'\n');
-            ensure!(line.len() <= MAX_LINE, "journal entry exceeds 64 KiB");
+            if line.len() > MAX_LINE {
+                return Err(EntryTooLarge.into());
+            }
             entries.push(entry);
             lines.push(line);
         }

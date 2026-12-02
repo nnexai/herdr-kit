@@ -168,6 +168,11 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
             return true;
         }
     }
+    let keys = [
+        coord_paths.dir.join("origin-keys"),
+        coord_paths.dir.join("remote-keys"),
+        coord_paths.dir.join("remote"),
+    ];
     for managed in [
         &coord_paths.sessions,
         &coord_paths.journal,
@@ -175,7 +180,10 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
         &coord_paths.lock,
         &coord_paths.up_lock,
         &coord_paths.watcher_lock,
-    ] {
+    ]
+    .into_iter()
+    .chain(&keys)
+    {
         if path == managed || path.starts_with(managed) {
             return true;
         }
@@ -703,7 +711,9 @@ fn check_availability(paths: &CoordPaths, rec: &AttachmentRec) -> Availability {
     if rec.pruned {
         return Availability::Pruned;
     }
-    if rec.machine.is_some() {
+    // A reference to a file on another machine cannot be opened here; a
+    // staged copy of it is a local file like any other.
+    if rec.machine.is_some() && rec.mode == AttachmentMode::Ref {
         return Availability::Remote;
     }
     match rec.mode {
@@ -828,10 +838,11 @@ pub fn list(ctx: &Ctx, ws_filter: Option<&str>, task_filter: Option<&str>) -> Re
                 Availability::Available(_, len) => Some(len),
                 _ => rec.bytes,
             };
+            // A remote source string is display text, never a local path.
             let resolved = avail
                 .path()
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| rec.source_path.clone());
+                .or_else(|| rec.machine.is_none().then(|| rec.source_path.clone()));
             let unsafe_reason = match &avail {
                 Availability::Unsafe(msg) => Some(msg.as_str()),
                 _ => None,
