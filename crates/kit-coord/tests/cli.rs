@@ -364,12 +364,14 @@ fn delegate_start_report_and_send_readiness() {
     let started: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(started["task"], task);
     let before = h.journal();
-    h.queue("herdr-app", "ls", &json!({"spaces":[{"id":"existing","name":"Remote","folder":h.root(),"machine":"remote","tabs":[]}]}));
+    term["labels"]["herdr.space"] = json!("remote/existing");
+    h.queue("hc", "get", &term);
     let refused = h.run(&["task", "send", &task, "--text", "hello"]);
     assert_eq!(refused.status.code(), Some(3));
     assert_eq!(serde_json::from_slice::<Value>(&refused.stderr).unwrap()["error"]["code"], "remote_placement_unsupported");
     assert_eq!(h.journal(), before);
-    h.queue("herdr-app", "ls", &space);
+    term["labels"]["herdr.space"] = json!("existing");
+    h.queue("hc", "get", &term);
     assert_eq!(h.ok(&["explain", &task, "--json"])["kind"], "task");
     let entries = h.journal();
     let kinds: Vec<_> = entries[1..]
@@ -492,6 +494,8 @@ fn task_send_steers_working_omp_after_readiness_but_not_startup_or_permission_pr
         "--reject",
         "2=no",
     ]);
+    let app_calls = h.calls("herdr-app");
+    fs::remove_file(&h.app).unwrap();
     let startup = h.run(&["task", "send", &task, "--text", "not yet"]);
     assert_eq!(startup.status.code(), Some(4));
     assert!(!h.calls("hc").lines().any(|line| line.contains("\tsend\t")));
@@ -503,6 +507,7 @@ fn task_send_steers_working_omp_after_readiness_but_not_startup_or_permission_pr
         &json!({"turn":1,"started":false,"status":"working"}),
     );
     let steered = h.ok(&["task", "send", &task, "--text", "also check the tests"]);
+    assert_eq!(h.calls("herdr-app"), app_calls);
     assert_eq!(steered["delivery"], "steering");
     assert_eq!(steered["steered"], true);
     let calls = h.calls("hc");
