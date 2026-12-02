@@ -272,9 +272,9 @@ as a Herdr machine first (`hc machine add <machine>`).
    ```
 
    `--host-cli` and `--host-data-dir` name the host's binary and data
-   directory; the coordinator's own data directory stays the global
-   `--data-dir`, and a host data directory equal to or containing it is
-   refused. This reads the machine's core id from `hc machine ls`, generates
+   directory, as absolute paths on the host; the coordinator's own data
+   directory stays the global `--data-dir`, and the two may be the same path.
+   This reads the machine's core id from `hc machine ls`, generates
    a key in `<data-dir>/coord/remote-keys/<machine>.key`, hands it to the
    host, which stores it in `<host data dir>/coord/origin-keys/<coordinator
    core id>.key`, and writes `<data-dir>/coord/machines.json`. Neither side

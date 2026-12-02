@@ -325,14 +325,16 @@ fn remote_serve_answers_with_exactly_one_json_object_on_stdout() {
     assert!(h.journal().is_empty());
 }
 
-#[test]
-fn machines_enroll_keeps_the_key_in_the_origin_data_dir() {
+/// Enroll machine `m` from an origin whose data dir is `<A>`, naming
+/// `host_data_dir(<A>)` as the host's. The fake host runs the real kit-coord
+/// rooted in its own directory, whatever path the origin names. Checks that
+/// the origin's key and `machines.json` land under `<A>/coord`, that the host
+/// stored the same key, and that the exec argv carries the named path.
+/// Returns the harness, `<A>` and the named host path.
+fn enroll_through_fake_host(host_data_dir: impl Fn(&Path) -> PathBuf) -> (Harness, PathBuf, String) {
     let h = Harness::new();
     let origin = h.root().join("data");
-    // The host data dir as the person names it: a path on the other machine.
-    let named = h.root().join("host-data");
-    let named = named.to_str().unwrap();
-    // The fake host runs the real kit-coord, rooted where that host keeps its data.
+    let named = host_data_dir(&origin).to_str().unwrap().to_owned();
     let host = h.root().join("host-b");
     fs::create_dir_all(host.join("coord")).unwrap();
     fs::write(
@@ -356,26 +358,12 @@ fn machines_enroll_keeps_the_key_in_the_origin_data_dir() {
     )
     .unwrap();
     fs::set_permissions(&handler, fs::Permissions::from_mode(0o755)).unwrap();
-    let enroll = |dir: &str| {
-        h.run(&[
-            "machines", "enroll", "m", "--host-cli", "/opt/kit/kit-coord", "--host-data-dir", dir,
-        ])
-    };
-    // The origin's own data dir, or one containing it, is refused before any call.
-    for wrong in [origin.as_path(), h.root()] {
-        let o = enroll(wrong.to_str().unwrap());
-        assert_eq!(o.status.code(), Some(3));
-        let reply: Value = serde_json::from_slice(&o.stderr).unwrap();
-        assert_eq!(reply["error"]["code"], "invalid_request");
-    }
-    assert!(h.calls("hc").is_empty());
-    assert!(!origin.join("coord/remote-keys").exists());
-
-    let o = enroll(named);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let o = h.run(&[
+        "machines", "enroll", "m", "--host-cli", "/opt/kit/kit-coord", "--host-data-dir", &named,
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let out: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(out["core_id"], "core-b");
-    // The key and machines.json land in the origin's data dir, and the host got the same key.
     let key_path = origin.join("coord/remote-keys/m.key");
     let key = fs::read(&key_path).unwrap();
     assert_eq!(key.len(), 32);
@@ -388,13 +376,24 @@ fn machines_enroll_keeps_the_key_in_the_origin_data_dir() {
         machines["machines"]["m"]["cli"],
         json!(["/opt/kit/kit-coord", "--data-dir", named])
     );
-    // The host path names the other machine: nothing is written there on this one.
-    assert!(!Path::new(named).exists());
     let calls = h.calls("hc");
     let exec = calls.lines().find(|l| l.contains("\texec\t")).unwrap();
     assert!(exec.ends_with(&format!(
         "\t--\t/opt/kit/kit-coord\t--data-dir\t{named}\tremote\taccept-origin\t--origin\tcore-a"
     )));
+    (h, origin, named)
+}
+
+#[test]
+fn machines_enroll_keeps_the_key_in_the_origin_data_dir() {
+    // The host path names the other machine: nothing is written there on this one.
+    let (h, _, named) = enroll_through_fake_host(|origin| origin.with_file_name("host-data"));
+    assert!(!Path::new(&named).exists());
+    drop(h);
+    // Both machines may use the same path; the host's files stay on the host.
+    let (_h, origin, named) = enroll_through_fake_host(Path::to_path_buf);
+    assert_eq!(Path::new(&named), origin);
+    assert!(!origin.join("coord/origin-keys").exists());
 }
 
 #[test]

@@ -728,15 +728,6 @@ pub fn enroll(ctx: &Ctx, machine: &str, host_cli: &Path, host_data_dir: &Path) -
             "--host-cli and --host-data-dir must be absolute paths on the host",
         ));
     }
-    // A host data dir holding this coordinator's own data root is the
-    // origin's directory given by mistake; enrolling would mix the two.
-    let own = [Some(ctx.root.clone()), fs::canonicalize(&ctx.root).ok()];
-    if own.iter().flatten().any(|root| root.starts_with(host_data_dir)) {
-        return Err(error::refused(
-            "invalid_request",
-            "--host-data-dir contains this coordinator's own data directory; give the host's",
-        ));
-    }
     let mut machines = Machines::load(&ctx.paths)?;
     if machines.machines.contains_key(machine) {
         return Err(error::refused(
