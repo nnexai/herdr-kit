@@ -5,6 +5,7 @@ use super::{
     ids::{TaskId, WsId},
     journal::{Journal, Locked},
     kinds::{Actor, Check, Kind, ResType, ResourceRef, SessionMode},
+    remote::{self, Host},
     state::{ResourceRec, Retained, State, TaskState, WsState},
 };
 use anyhow::{Context, Result, ensure};
@@ -149,7 +150,9 @@ pub fn check_worktree(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec
     let head = git::rev(path, "HEAD")?;
     let count = git::unreachable_count(repo(rec)?, &head, delivery(state, rec)?)?;
     let mut clear = true;
-    for address in ctx.hc.list(false, None)? {
+    // Another machine's terminal cannot be inside this machine's worktree.
+    let local = ctx.hc.list(false, None)?;
+    for address in local.into_iter().filter(|a| remote::machine_of(a).is_none()) {
         if let Some(t) = ctx.hc.get(&address)? {
             if t.live()
                 && (Path::new(&t.cwd).starts_with(path)
@@ -324,6 +327,10 @@ fn reason_name(name: &str) -> &str {
         "nothing_running" => "program_running",
         "tabs_released" => "tabs_open",
         "no_terminal_inside" => "terminal_in_worktree",
+        "host_pinned" => "remote_unreachable",
+        "not_last_tab" => "last_tab_in_space",
+        "own_tab_only" => "tab_shared",
+        "bound_incarnation" => "incarnation_mismatch",
         _ => name,
     }
 }
@@ -431,6 +438,150 @@ pub fn reconcile_result(
     )?;
     Ok(json!({"task": task_id, "source_task": source_id, "result": result, "terminal": terminal}))
 }
+/// The pinned host of a remote task tab, when it is connected and still the
+/// core the task ran on; `None` for a local tab.
+fn tab_host(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Option<Result<Host>> {
+    remote::machine_of(&rec.r.name)?;
+    let task = rec.task.as_ref().and_then(|id| state.tasks.get(id));
+    Some(match task.and_then(|t| t.host.as_ref()) {
+        Some(pinned) => Host::pin(ctx, &pinned.machine).and_then(|host| {
+            if host.core_id == pinned.core_id {
+                Ok(host)
+            } else {
+                Err(error::refused(
+                    "remote_identity_mismatch",
+                    format!("{} is pinned to another core now", pinned.machine),
+                ))
+            }
+        }),
+        None => Err(anyhow::anyhow!("remote tab {} has no host", rec.r.name)),
+    })
+}
+/// Whether a tab no longer exists. A remote tab is gone only when its
+/// connected, pinned host says the bound agent is missing.
+fn tab_gone(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<bool> {
+    match tab_host(ctx, state, rec) {
+        None => Ok(ctx.hc.get(&rec.r.name)?.is_none()),
+        Some(Ok(host)) => Ok(rec
+            .task
+            .as_ref()
+            .is_some_and(|id| host.verify(id.as_str()).is_ok_and(|v| v.state == "missing"))),
+        Some(Err(_)) => Ok(false),
+    }
+}
+/// The release checks of a tab. A remote tab also needs its pinned host, a
+/// tab of the space it does not own (so the person's Space stays open), and
+/// a tab holding only its own terminal.
+fn tab_checks(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec<Check>> {
+    let Some(host) = tab_host(ctx, state, rec) else {
+        return check_tab(ctx, state, rec);
+    };
+    if let Err(e) = host {
+        return Ok(vec![check("host_pinned", false, Some(format!("{e:#}")))]);
+    }
+    let mut checks = check_tab(ctx, state, rec)?;
+    let space = ctx
+        .app
+        .ls()
+        .ok()
+        .and_then(|app| app.space(rec.r.space.as_deref().unwrap_or_default()).cloned());
+    let mine = space.as_ref().and_then(|s| {
+        s.tabs
+            .iter()
+            .find(|t| t.terminals.iter().any(|p| p.terminal == rec.r.name))
+    });
+    checks.push(check("host_pinned", true, None));
+    checks.push(check(
+        "not_last_tab",
+        space
+            .as_ref()
+            .is_some_and(|s| s.tabs.iter().any(|t| Some(&t.id) != mine.map(|m| &m.id))),
+        None,
+    ));
+    checks.push(check(
+        "own_tab_only",
+        space.is_some()
+            && mine.is_none_or(|t| t.terminals.iter().all(|p| p.terminal == rec.r.name)),
+        None,
+    ));
+    Ok(checks)
+}
+/// How ending a tab went: released with a note, or retained by a failed check.
+struct Ended {
+    note: Option<String>,
+    retained: Option<Check>,
+    finding: Option<String>,
+}
+/// End a tab whose checks passed. A remote one is ended by its host, which
+/// kills only the bound incarnation; its tab closes once empty and the host
+/// forgets the task on a best-effort basis.
+fn end_any_tab(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Ended> {
+    let Some(host) = tab_host(ctx, state, rec) else {
+        end_tab(ctx, rec)?;
+        return Ok(Ended {
+            note: None,
+            retained: None,
+            finding: None,
+        });
+    };
+    let host = host?;
+    let task = rec.task.as_ref().context("remote tab has no task")?;
+    if let Err(e) = host.call("kill", &remote::task_arg(task.as_str()), None) {
+        if remote::refusal(&e) == Some("incarnation_mismatch") {
+            return Ok(Ended {
+                note: None,
+                retained: Some(check("bound_incarnation", false, Some(format!("{e:#}")))),
+                finding: None,
+            });
+        }
+        return Err(e);
+    }
+    close_empty_tab(ctx, rec.r.tab.as_deref())?;
+    let finding = host
+        .call("forget", &remote::task_arg(task.as_str()), None)
+        .err()
+        .map(|e| {
+            format!(
+                "{} kept its records of {}: {e:#}",
+                host.machine,
+                task.as_str()
+            )
+        });
+    Ok(Ended {
+        note: Some(format!("ended on {} ({})", host.machine, host.core_id)),
+        retained: None,
+        finding,
+    })
+}
+/// Journal how ending a tab went; returns the failed check when retained.
+fn record_end(
+    lock: &mut Locked<'_>,
+    actor: &Actor,
+    now: u64,
+    rec: &ResourceRec,
+    ended: Ended,
+) -> Result<Option<Check>> {
+    if let Some(failed) = ended.retained {
+        record_checks(lock, actor, now, rec, std::slice::from_ref(&failed), Mode::Command)?;
+        return Ok(Some(failed));
+    }
+    released(lock, actor, now, rec, ended.note.as_deref())?;
+    if let Some(summary) = ended.finding {
+        lock.append(
+            actor,
+            now,
+            vec![(
+                rec.ws.clone(),
+                rec.task.clone(),
+                Kind::ReconcileFinding {
+                    code: "remote_forget_failed".into(),
+                    summary,
+                },
+            )],
+        )?;
+    }
+    Ok(None)
+}
 pub fn release_task_tab(
     ctx: &Ctx,
     j: &Journal,
@@ -445,16 +596,18 @@ pub fn release_task_tab(
         return Ok(Vec::new());
     };
     let _terminal_guard = ctx.terminal_lock(&rec.r.name)?;
-    if ctx.hc.get(&rec.r.name)?.is_none() {
+    if tab_gone(ctx, &state, rec)? {
         released(&mut lock, actor, ctx.now(), rec, Some("gone"))?;
         return Ok(Vec::new());
     }
-    let checks = check_tab(ctx, &state, rec)?;
+    let mut checks = tab_checks(ctx, &state, rec)?;
     record_checks(&mut lock, actor, ctx.now(), rec, &checks, Mode::Command)?;
     if checks.iter().all(|c| c.ok) {
         drop(lock);
-        end_tab(ctx, rec)?;
-        released(&mut j.lock()?, actor, ctx.now(), rec, None)?;
+        let ended = end_any_tab(ctx, &state, rec)?;
+        if let Some(failed) = record_end(&mut j.lock()?, actor, ctx.now(), rec, ended)? {
+            checks.push(failed);
+        }
     }
     Ok(checks)
 }
@@ -470,9 +623,9 @@ fn owned_of<'a>(
         .filter(move |r| r.ws.as_ref() == Some(id) && r.r.r#type == typ && r.owned && !r.released)
 }
 /// Whether the resource no longer exists outside the journal.
-fn gone(ctx: &Ctx, rec: &ResourceRec) -> Result<bool> {
+fn gone(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<bool> {
     Ok(match rec.r.r#type {
-        ResType::Tab => ctx.hc.get(&rec.r.name)?.is_none(),
+        ResType::Tab => tab_gone(ctx, state, rec)?,
         ResType::Space => ctx.app.ls()?.space(&rec.r.name).is_none(),
         ResType::Worktree => !git::worktree_list(repo(rec)?)?
             .iter()
@@ -489,7 +642,7 @@ fn release_checks(
     sha: Option<&str>,
 ) -> Result<Vec<Check>> {
     Ok(match rec.r.r#type {
-        ResType::Tab => check_tab(ctx, state, rec)?,
+        ResType::Tab => tab_checks(ctx, state, rec)?,
         ResType::Space => check_space(ctx, state, rec, &ctx.app.ls()?)?,
         ResType::Worktree => check_worktree(ctx, state, rec)?,
         ResType::Branch => {
@@ -557,7 +710,7 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             if holder.is_some_and(|holder| owned_of(&state, id, holder).next().is_some()) {
                 continue;
             }
-            if gone(ctx, &rec)? {
+            if gone(ctx, &state, &rec)? {
                 released(&mut lock, actor, ctx.now(), &rec, Some("gone"))?;
                 result.released.push(rec.r.clone());
                 continue;
@@ -581,9 +734,17 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             match typ {
                 ResType::Tab => {
                     drop(lock);
-                    let result = end_tab(ctx, &rec);
+                    let ended = end_any_tab(ctx, &state, &rec);
                     lock = j.lock()?;
-                    result?;
+                    if let Some(failed) = record_end(&mut lock, actor, ctx.now(), &rec, ended?)? {
+                        changed = true;
+                        if result.retained.is_none() {
+                            result.retained = Some(retained(vec![failed], ctx.now()));
+                        }
+                        continue;
+                    }
+                    result.released.push(rec.r.clone());
+                    continue;
                 }
                 ResType::Space => {
                     if let Err(e) = ctx
@@ -738,6 +899,10 @@ mod tests {
                 person_turns: 0,
                 working_ms: 0,
                 attachments: vec![],
+                host: None,
+                remote: None,
+                remote_seq: 0,
+                host_state: None,
             },
         );
         let rec = ResourceRec {

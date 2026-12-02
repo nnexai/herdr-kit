@@ -133,6 +133,7 @@ fn blocked_item_survives_ack_and_handoff_and_consumes_note_once() {
         Kind::TaskProgress {
             summary: "stale preflight progress".into(),
             attachments: vec![],
+            remote: None,
         },
     );
     ack(&j, START + 3);
@@ -199,6 +200,7 @@ fn blocked_item_closes_on_clear_answer_send_close_or_later_report() {
             summary: "finished".into(),
             result: None,
             attachments: vec![],
+            remote: None,
         },
         Kind::TaskSent {
             message: "/tmp/answer".into(),
@@ -248,6 +250,7 @@ fn blocked_item_closes_on_clear_answer_send_close_or_later_report() {
                 summary: "Need the person".into(),
                 result: None,
                 attachments: vec![],
+                remote: None,
             },
         );
         ack(&j, START + 1);
@@ -262,6 +265,7 @@ fn blocked_item_closes_on_clear_answer_send_close_or_later_report() {
                 summary: "Person unblocked me".into(),
                 result: None,
                 attachments: vec![],
+                remote: None,
             },
         );
         let s = j.read_state().unwrap();

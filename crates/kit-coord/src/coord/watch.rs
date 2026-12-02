@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 use std::{fs::OpenOptions, io, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+/// A remote agent the host must confirm as the bound incarnation before a send.
+type Confirm = Option<(super::remote::Host, super::state::Task)>;
+
 struct PendingSend {
     _guard: std::fs::File,
     result: std::sync::mpsc::Receiver<Result<()>>,
@@ -18,6 +21,7 @@ impl PendingSend {
     /// Starts `command` in the background; a later tick picks up its result.
     fn start(
         command: std::process::Command,
+        confirm: Confirm,
         guard: std::fs::File,
         ws: Option<WsId>,
         task: Option<TaskId>,
@@ -25,7 +29,7 @@ impl PendingSend {
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         tokio::spawn(async move {
-            let _ = tx.send(deliver(command).await);
+            let _ = tx.send(deliver(command, confirm).await);
         });
         Self {
             _guard: guard,
@@ -37,8 +41,11 @@ impl PendingSend {
     }
 }
 
-async fn deliver(command: std::process::Command) -> Result<()> {
+async fn deliver(command: std::process::Command, confirm: Confirm) -> Result<()> {
     use tokio::io::AsyncReadExt;
+    if let Some((host, task)) = confirm {
+        tokio::task::spawn_blocking(move || super::remote_place::confirm(&host, &task)).await??;
+    }
     let mut command = tokio::process::Command::from(command);
     command
         .stdin(Stdio::null())
@@ -129,8 +136,29 @@ pub struct Core {
     pub loaded_seq: u64,
     pending: BTreeMap<String, PendingSend>,
     retry_after: BTreeMap<String, u64>,
+    drains: Drains,
+}
+/// Remote outbox drains: at most one in flight per task, off the tick.
+#[derive(Default)]
+struct Drains {
+    running: BTreeMap<TaskId, std::sync::mpsc::Receiver<Result<usize>>>,
+    /// A failed drain is not retried before this time.
+    retry_after: BTreeMap<TaskId, u64>,
+    /// The outbox hint each task was last drained for.
+    hinted: BTreeMap<TaskId, u64>,
 }
 impl Core {
+    pub fn new(release: String, started_ms: u64) -> Self {
+        Self {
+            facts: Facts::default(),
+            release,
+            started_ms,
+            loaded_seq: 0,
+            pending: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
+            drains: Drains::default(),
+        }
+    }
     fn observe(&mut self, term: Term) {
         if term.word() == Some("working") {
             if let Some(ms) = term.status_ms {
@@ -144,6 +172,9 @@ impl Core {
             Line::Snapshot(terms) => {
                 self.facts.terms.clear();
                 self.facts.initialized = true;
+                // A snapshot omits unreachable machines' terminals; nothing is
+                // concluded about remote tasks until reconcile reads both again.
+                self.facts.reach = None;
                 for term in terms {
                     self.facts.terms.insert(term.address.clone(), term);
                 }
@@ -152,15 +183,117 @@ impl Core {
                 self.facts.terms.remove(&terminal);
                 self.facts.working_since.remove(&terminal);
             }
-            Line::Event { terminal, kind } if kind != "title" => {
-                if let Some(term) = hc.get(&terminal)? {
-                    self.observe(term);
-                } else {
+            Line::Event { terminal, kind } if kind != "title" => match hc.get(&terminal) {
+                Ok(Some(term)) => self.observe(term),
+                Ok(None) => {
                     self.facts.terms.remove(&terminal);
                 }
-            }
+                Err(e) => {
+                    let machine = super::remote::machine_of(&terminal);
+                    if machine.is_none() || super::adapter::error_kind(&e) != Some("unavailable") {
+                        return Err(e);
+                    }
+                    if let Some(m) = self
+                        .facts
+                        .reach
+                        .as_mut()
+                        .and_then(|r| r.machines.get_mut(machine.unwrap_or_default()))
+                    {
+                        m.state = "unreachable".into();
+                    }
+                }
+            },
             _ => {}
         }
+        Ok(())
+    }
+    /// Ingest remote outboxes: of every running remote task on a connected,
+    /// pinned host when `all`, otherwise of those whose terminal announces
+    /// an entry not drained yet.
+    fn drain(&mut self, ctx: &Ctx, state: &State, all: bool) {
+        let finished: Vec<_> = self
+            .drains
+            .running
+            .iter()
+            .filter_map(|(id, rx)| match rx.try_recv() {
+                Ok(result) => Some((id.clone(), result)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(e) => Some((id.clone(), Err(e.into()))),
+            })
+            .collect();
+        for (id, result) in finished {
+            self.drains.running.remove(&id);
+            if let Err(e) = result {
+                eprintln!("watch drain {}: {e:#}", id.as_str());
+                self.drains.hinted.remove(&id);
+                self.drains
+                    .retry_after
+                    .insert(id, ctx.now().saturating_add(30_000));
+            }
+        }
+        let Some(reach) = &self.facts.reach else {
+            return;
+        };
+        let Ok(machines) = super::remote::Machines::load(&ctx.paths) else {
+            return;
+        };
+        for t in state
+            .tasks
+            .values()
+            .filter(|t| t.state != super::state::TaskState::Closed && t.remote.is_some())
+        {
+            let Some(pinned) = &t.host else { continue };
+            if self.drains.running.contains_key(&t.id)
+                || self
+                    .drains
+                    .retry_after
+                    .get(&t.id)
+                    .is_some_and(|until| ctx.now() < *until)
+            {
+                continue;
+            }
+            let hint = t
+                .terminal
+                .as_ref()
+                .and_then(|a| self.facts.terms.get(a))
+                .and_then(|term| term.label("coord.outbox"))
+                .and_then(|s| s.parse::<u64>().ok());
+            let drained = self.drains.hinted.get(&t.id).copied().unwrap_or(0);
+            let hinted = hint.is_some_and(|seq| seq > t.remote_seq.max(drained));
+            if !all && !hinted {
+                continue;
+            }
+            let Some(enrolled) = machines.machines.get(&pinned.machine) else {
+                continue;
+            };
+            let Ok(host) = super::remote::Host::pinned(ctx, &pinned.machine, enrolled, reach)
+            else {
+                continue;
+            };
+            if host.core_id != pinned.core_id {
+                continue;
+            }
+            if let Some(hint) = hint {
+                self.drains.hinted.insert(t.id.clone(), hint);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let paths = ctx.paths.clone();
+            let task = t.id.clone();
+            std::thread::spawn(move || {
+                let now = || {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                };
+                let _ = tx.send(super::ingest::drain(&host, &paths, &task, &now));
+            });
+            self.drains.running.insert(t.id.clone(), rx);
+        }
+    }
+    /// A reconcile pass, then a drain of every remote outbox.
+    fn reconcile(&mut self, ctx: &Ctx, j: &Journal) -> Result<()> {
+        reconcile::reconcile(ctx, j, &mut self.facts)?;
+        self.drain(ctx, &j.read_state()?, true);
         Ok(())
     }
     fn load(&mut self, j: &Journal) -> Result<()> {
@@ -302,7 +435,9 @@ impl Core {
         self.load(j)?;
         self.record_deliveries(ctx, j)?;
         self.load(j)?;
-        let actions = rules::evaluate(&j.read_state()?, &self.facts, cfg, ctx.now());
+        let state = j.read_state()?;
+        self.drain(ctx, &state, false);
+        let actions = rules::evaluate(&state, &self.facts, cfg, ctx.now());
         let batch = Journal::with_context(&ctx.paths, super::new_op()?, None)?;
         let mut written = Vec::new();
         for action in actions {
@@ -320,8 +455,12 @@ impl Core {
                     let Some(guard) = self.delivery_slot(ctx, &terminal) else {
                         continue;
                     };
-                    let Some(term) = ctx.hc.get(&terminal)? else {
-                        continue;
+                    let remote = super::remote::machine_of(&terminal).is_some();
+                    let term = match ctx.hc.get(&terminal) {
+                        Ok(Some(term)) => term,
+                        Ok(None) => continue,
+                        Err(_) if remote => continue,
+                        Err(e) => return Err(e),
                     };
                     let lock = batch.lock()?;
                     if !self.wanted(lock.state(), cfg, ctx.now(), &key)
@@ -334,10 +473,23 @@ impl Core {
                     if !self.wanted(lock.state(), cfg, ctx.now(), &key) {
                         continue;
                     }
+                    // A remote agent is confirmed by its host right before the send.
+                    let confirm = match task.as_ref().and_then(|id| lock.state().tasks.get(id)) {
+                        Some(t) if t.host.is_some() => {
+                            let pinned = t.host.as_ref().expect("remote task");
+                            match super::remote::Host::pin(ctx, &pinned.machine) {
+                                Ok(host) if host.core_id == pinned.core_id => {
+                                    Some((host, t.clone()))
+                                }
+                                _ => continue,
+                            }
+                        }
+                        _ => None,
+                    };
                     let command = ctx.hc.send_command(&terminal, &text);
                     self.pending.insert(
                         terminal,
-                        PendingSend::start(command, guard, ws, task, record),
+                        PendingSend::start(command, confirm, guard, ws, task, record),
                     );
                 }
                 Action::Append { ws, task, kind } => {
@@ -492,14 +644,7 @@ pub async fn run(ctx: Ctx) -> Result<Value> {
             },
         )],
     )?;
-    let mut core = Core {
-        facts: Facts::default(),
-        release,
-        started_ms,
-        loaded_seq: 0,
-        pending: BTreeMap::new(),
-        retry_after: BTreeMap::new(),
-    };
+    let mut core = Core::new(release, started_ms);
     let cfg = ctx.config()?;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
@@ -527,7 +672,7 @@ pub async fn run(ctx: Ctx) -> Result<Value> {
                         _ => break,
                     },
                     _ = tick.tick() => { if let Err(e) = core.tick(&ctx, &j, &cfg) { eprintln!("watch tick: {e:#}"); } },
-                    _ = recon.tick() => { if let Err(e) = reconcile::reconcile(&ctx, &j, &mut core.facts) { eprintln!("watch reconcile: {e:#}"); } },
+                    _ = recon.tick() => { if let Err(e) = core.reconcile(&ctx, &j) { eprintln!("watch reconcile: {e:#}"); } },
                     _ = heartbeat.tick() => heartbeat_step(&ctx, &j, &core, &terminal, &mut replacement)?,
                 }
             }
@@ -552,7 +697,7 @@ pub async fn run(ctx: Ctx) -> Result<Value> {
             tokio::select! {
                 _ = &mut delay => break,
                 _ = tick.tick() => { if let Err(e) = core.tick(&ctx, &j, &cfg) { eprintln!("watch tick: {e:#}"); } },
-                _ = recon.tick() => { if let Err(e) = reconcile::reconcile(&ctx, &j, &mut core.facts) { eprintln!("watch reconcile: {e:#}"); } },
+                _ = recon.tick() => { if let Err(e) = core.reconcile(&ctx, &j) { eprintln!("watch reconcile: {e:#}"); } },
                 _ = heartbeat.tick() => heartbeat_step(&ctx, &j, &core, &terminal, &mut replacement)?,
             }
         }
@@ -663,6 +808,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         core.on_line(snapshot, &hc).unwrap();
         core.on_line(title, &hc).unwrap();
@@ -696,6 +842,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         let mut outage = false;
         stream_started(&mut core);
@@ -733,6 +880,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         let terminal = Some("watcher-terminal".into());
         let mut replacement = crate::deployment::Replacement::default();
@@ -862,6 +1010,8 @@ mod tests {
                                 follows: None,
                                 role_hash: String::new(),
                                 brief_bytes: 0,
+                                host: None,
+                                usage: None,
                             },
                         ),
                         (
@@ -877,6 +1027,7 @@ mod tests {
                                 created_ms: 0,
                                 session: None,
                                 resumed: false,
+                                remote: None,
                             },
                         ),
                     ],
@@ -889,6 +1040,7 @@ mod tests {
                 loaded_seq: 0,
                 pending: BTreeMap::new(),
                 retry_after: BTreeMap::new(),
+                drains: Drains::default(),
             };
             core.on_line(Line::Snapshot(vec![term]), ctx.hc.as_ref())
                 .unwrap();
@@ -969,6 +1121,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         core.on_line(Line::Snapshot(vec![term]), ctx.hc.as_ref())
             .unwrap();
@@ -1065,6 +1218,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 0,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (Some(ws.clone()), Some(task.clone()), Kind::ResCreated(r)),
@@ -1081,6 +1236,7 @@ mod tests {
                             created_ms: 0,
                             session: None,
                             resumed: false,
+                            remote: None,
                         },
                     ),
                 ],
@@ -1093,6 +1249,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         let guard = ctx.terminal_lock("t1").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1102,7 +1259,7 @@ mod tests {
             "sleep 1; printf '{\"turn\":1,\"started\":true,\"status\":null}'",
         ]);
         tokio::spawn(async move {
-            let _ = tx.send(deliver(cmd).await);
+            let _ = tx.send(deliver(cmd, None).await);
         });
         core.pending.insert(
             "t1".into(),
@@ -1199,6 +1356,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 0,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (Some(ws.clone()), Some(task.clone()), Kind::ResCreated(r)),
@@ -1215,6 +1374,7 @@ mod tests {
                             created_ms: 0,
                             session: None,
                             resumed: false,
+                            remote: None,
                         },
                     ),
                 ],
@@ -1228,6 +1388,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         core.on_line(Line::Snapshot(vec![term]), ctx.hc.as_ref())
             .unwrap();
@@ -1288,6 +1449,7 @@ mod tests {
             loaded_seq: 0,
             pending: BTreeMap::new(),
             retry_after: BTreeMap::new(),
+            drains: Drains::default(),
         };
         core.on_line(Line::Snapshot(vec![term]), ctx.hc.as_ref())
             .unwrap();
@@ -1360,6 +1522,7 @@ mod tests {
                     loaded_seq: 0,
                     pending: BTreeMap::new(),
                     retry_after: BTreeMap::new(),
+                    drains: Drains::default(),
                 };
                 let mut stale = live.clone();
                 match cached {

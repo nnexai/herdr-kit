@@ -12,7 +12,9 @@ pub mod exec;
 pub mod ext;
 pub mod fold;
 pub mod git;
+pub mod host;
 pub mod ids;
+pub mod ingest;
 pub mod journal;
 pub mod kinds;
 pub mod launch;
@@ -21,6 +23,10 @@ pub mod paths;
 pub mod place;
 pub mod reconcile;
 pub mod release;
+pub mod remote;
+pub mod remote_place;
+#[cfg(test)]
+mod remote_tests;
 pub mod role;
 pub mod rules;
 pub mod state;
@@ -79,11 +85,7 @@ impl Ctx {
     }
 
     pub fn cli(&self) -> String {
-        self.cli_argv()
-            .iter()
-            .map(|s| shell_quote(s))
-            .collect::<Vec<_>>()
-            .join(" ")
+        shell_join(&self.cli_argv())
     }
 
     pub fn cli_argv(&self) -> Vec<String> {
@@ -153,10 +155,19 @@ fn shell_quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
+/// `argv` as one shell command line.
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|s| shell_quote(s))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub enum Output {
     Json(serde_json::Value),
     Text(String),
+    /// A JSON reply on standard output that ends the process with this code.
+    Exit(serde_json::Value, i32),
 }
 
 pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
@@ -172,6 +183,26 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
     let mut ctx = Ctx::new(root)?;
     ctx.cause = args.cause;
     let cmd = args.command;
+    if let C::Remote(remote) = &cmd {
+        // A host verb answers with exactly one JSON object on stdout.
+        let terminal = std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let mut input = || -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            std::io::stdin().take(1_048_577).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        return Ok(
+            match host::serve(&ctx, terminal.as_deref(), remote, &mut input) {
+                Ok(value) => Output::Json(value),
+                Err(e) => {
+                    let (code, exit) = error::exit_of(&e);
+                    Output::Exit(kit_core::error::json(&e, code), exit)
+                }
+            },
+        );
+    }
     let read_only = matches!(
         &cmd,
         C::Status { .. }
@@ -194,8 +225,37 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
     let caller = if read_only {
         Caller::Person { terminal: None }
     } else {
-        caller::resolve(ctx.hc.as_ref())?
+        caller::resolve(&ctx)?
     };
+    if matches!(caller, Caller::RemoteDelegate { .. }) {
+        // A remote delegate files into its host outbox and can do nothing else.
+        return Ok(Output::Json(match cmd {
+            C::Report {
+                outcome,
+                summary,
+                result,
+                attach,
+                attach_ref,
+            } => host::file(
+                &ctx,
+                &caller,
+                host::Filing::Report {
+                    outcome,
+                    summary: &summary,
+                    result: result.as_deref(),
+                    attach: &attach,
+                    attach_ref: &attach_ref,
+                },
+            )?,
+            C::Note { text } => host::file(&ctx, &caller, host::Filing::Note(&text))?,
+            _ => {
+                return Err(error::refused(
+                    "forbidden_caller",
+                    "a remote delegate can only report and note",
+                ));
+            }
+        }));
+    }
     let person = matches!(caller, Caller::Person { .. });
     let coordinator = matches!(caller, Caller::Coordinator);
     let delegate = matches!(caller, Caller::Delegate { .. });
@@ -497,6 +557,7 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
             command: ConfigCommand::Set { key, value },
         } => place::config_set(&ctx, &caller, &key, &value)?,
         C::Stats { since, .. } => place::stats(&ctx, since.as_deref())?,
+        C::Remote(_) => unreachable!("served before caller resolution"),
     };
     Ok(Output::Json(value))
 }

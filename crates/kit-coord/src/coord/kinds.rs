@@ -238,6 +238,33 @@ pub struct Rejected {
     pub rung: u8,
     pub reason: String,
 }
+/// The enrolled machine a remote task runs on, pinned to its Herdr core id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRef {
+    pub machine: String,
+    pub core_id: String,
+}
+/// What proves that a remote process is the one that was started: its
+/// process start time and the boot of the host it runs on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incarnation {
+    pub starttime: u64,
+    pub boot_id: String,
+}
+/// How a remote delegate is told to report: the host's own CLI and result path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStart {
+    pub incarnation: Incarnation,
+    pub cli: String,
+    pub result: PathBuf,
+}
+/// The host outbox entry a journal entry was ingested from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSeq {
+    pub machine: String,
+    pub core_id: String,
+    pub seq: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
@@ -295,6 +322,10 @@ pub enum Kind {
         role_hash: String,
         #[serde(default)]
         brief_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Value>,
     },
     #[serde(rename = "task.started")]
     TaskStarted {
@@ -310,6 +341,8 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<SessionRef>,
         resumed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteStart>,
     },
     #[serde(rename = "task.launch_details")]
     TaskLaunchDetails {
@@ -335,6 +368,8 @@ pub enum Kind {
         result: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteSeq>,
     },
     #[serde(rename = "task.result_reconciled")]
     TaskResultReconciled {
@@ -347,11 +382,25 @@ pub enum Kind {
         summary: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteSeq>,
     },
     #[serde(rename = "artifact.pruned")]
     ArtifactPruned { ids: Vec<String>, reason: String },
     #[serde(rename = "task.note")]
-    TaskNote { text: String },
+    TaskNote {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteSeq>,
+    },
+    /// A remote task's host changed between connected and not reachable or
+    /// not the pinned core; recorded once per episode.
+    #[serde(rename = "task.host")]
+    TaskHost {
+        machine: String,
+        state: String,
+        summary: String,
+    },
     #[serde(rename = "task.start_blocked")]
     TaskStartBlocked { terminal: String, after_secs: u64 },
     #[serde(rename = "task.attention")]
@@ -546,6 +595,7 @@ impl Kind {
             Self::TaskBlockedReminder { .. } => "task.blocked_reminder",
             Self::TaskStalled { .. } => "task.stalled",
             Self::TaskDormant { .. } => "task.dormant",
+            Self::TaskHost { .. } => "task.host",
             Self::TaskClosed { .. } => "task.closed",
             Self::TaskTurn { .. } => "task.turn",
             Self::CoordTurn { .. } => "coord.turn",
@@ -589,6 +639,7 @@ impl Kind {
             | Self::ReconcileFinding { .. }
             | Self::WsRetained { .. } => true,
             Self::TaskAttention { state, .. } => *state != AttentionState::Clear,
+            Self::TaskHost { state, .. } => state != "connected",
             Self::InstructionSet { .. }
             | Self::Correction { .. }
             | Self::ThreadOpened { .. }
@@ -629,6 +680,7 @@ mod tests {
             summary: "done".into(),
             result: None,
             attachments: vec![],
+            remote: None,
         };
         assert_eq!(
             serde_json::to_value(&report).unwrap()["data"]["result"],
@@ -811,6 +863,8 @@ mod insight_tests {
                 request: None,
                 follows: None,
                 brief_bytes: 0,
+                host: None,
+                usage: None,
                 ..
             }
         ));

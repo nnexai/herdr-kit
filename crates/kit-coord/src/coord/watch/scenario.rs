@@ -281,6 +281,7 @@ impl Scenario {
                 loaded_seq: 0,
                 pending: BTreeMap::new(),
                 retry_after: BTreeMap::new(),
+                drains: Drains::default(),
             },
             cfg: Config::default(),
             world,

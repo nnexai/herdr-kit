@@ -28,6 +28,13 @@ async fn main() {
             serde_json::to_string(&value).expect("serializable response")
         ),
         Ok(coord::Output::Text(text)) => print!("{text}"),
+        Ok(coord::Output::Exit(value, code)) => {
+            println!(
+                "{}",
+                serde_json::to_string(&value).expect("serializable response")
+            );
+            std::process::exit(code);
+        }
         Err(error) => {
             let (code, exit) = coord::error::exit_of(&error);
             eprintln!("{}", kit_core::error::json(&error, code));

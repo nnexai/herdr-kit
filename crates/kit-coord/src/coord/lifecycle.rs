@@ -142,7 +142,11 @@ pub(super) fn same_coordinator(t: &super::adapter::Term, rec: &super::state::Coo
             .is_none_or(|p| t.pid.and_then(|v| i32::try_from(v).ok()) == Some(p))
         && rec.created_ms.is_none_or(|v| t.created_ms == v)
 }
+/// Stop this machine's managed terminal; a federated address is never touched.
 fn stop_locked(ctx: &Ctx, address: &str, role: &str) -> Result<()> {
+    if address.contains('/') {
+        return Ok(());
+    }
     if let Some(t) = ctx.hc.get(address)? {
         if managed(&t, role) {
             if t.live() {
@@ -157,8 +161,11 @@ fn stop(ctx: &Ctx, address: &str, role: &str) -> Result<()> {
     let _terminal = ctx.terminal_lock(address)?;
     stop_locked(ctx, address, role)
 }
+/// This machine's live managed terminal of `role`. Federated listings also
+/// show other machines' coordinators and watchers, which are never ours.
 fn find(ctx: &Ctx, role: &str) -> Result<Option<super::adapter::Term>> {
-    for id in ctx.hc.list(false, Some(("coord.role", role)))? {
+    let local = ctx.hc.list(false, Some(("coord.role", role)))?;
+    for id in local.into_iter().filter(|id| !id.contains('/')) {
         if let Some(t) = ctx.hc.get(&id)? {
             if t.live() && managed(&t, role) {
                 return Ok(Some(t));

@@ -142,6 +142,7 @@ pub fn launch_with_started(
     let term = ctx
         .hc
         .run(&RunSpec {
+            on: None,
             name: plan.name.clone(),
             cwd: plan.cwd.clone(),
             labels,

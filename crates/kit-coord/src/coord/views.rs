@@ -170,10 +170,21 @@ fn task_json(t: &Task) -> Value {
     if let Some(effort) = &t.effort {
         obj["effort"] = json!(effort);
     }
+    obj["host"] = json!(host_name(t));
+    obj["host_state"] = json!(host_state(t));
     if !t.attachments.is_empty() {
         obj["attachments"] = json!(t.attachments);
     }
     obj
+}
+
+/// `local`, or the machine a remote task runs on.
+fn host_name(t: &Task) -> &str {
+    t.host.as_ref().map_or("local", |h| h.machine.as_str())
+}
+/// The task host's reachability: `connected` unless an episode is open.
+fn host_state(t: &Task) -> &str {
+    t.host_state.as_deref().unwrap_or("connected")
 }
 
 fn ws_json(state: &State, w: &Ws) -> Value {
@@ -247,6 +258,9 @@ pub fn board_text(state: &State, now_ms: u64, all: bool) -> String {
                 format!("{:?}", t.state)
             };
             out.push_str(&format!("- {}: {} ({label})", t.id.as_str(), t.title));
+            if t.host.is_some() {
+                out.push_str(&format!(" [host {}: {}]", host_name(t), host_state(t)));
+            }
             if let Some(summary) = &t.summary {
                 out.push_str(&format!(" — {summary}"));
             }

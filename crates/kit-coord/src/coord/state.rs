@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::ids::{TaskId, WsId};
 use super::kinds::{
-    AttachmentKind, AttachmentMode, AttentionState, Check, Follows, Outcome, RatingValue, Rejected,
-    ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
+    AttachmentKind, AttachmentMode, AttentionState, Check, Follows, HostRef, Outcome, RatingValue,
+    Rejected, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
 };
 
-pub const FOLD_VERSION: u32 = 10;
+pub const FOLD_VERSION: u32 = 11;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -177,6 +177,18 @@ pub struct Task {
     pub working_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRec>,
+    /// The enrolled machine of a remote task; `None` for a local one.
+    #[serde(default)]
+    pub host: Option<HostRef>,
+    /// How the current remote agent was started and must report.
+    #[serde(default)]
+    pub remote: Option<RemoteStart>,
+    /// The highest host outbox entry already ingested.
+    #[serde(default)]
+    pub remote_seq: u64,
+    /// The host state of the open reachability episode; `None` while connected.
+    #[serde(default)]
+    pub host_state: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

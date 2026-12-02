@@ -229,6 +229,99 @@ pub enum CoordCommand {
     },
     /// Run the coordinator watcher in the foreground.
     Watch,
+    /// Serve an enrolled origin as its delegate host; that origin calls it through `hc exec`.
+    #[command(hide = true)]
+    Remote(RemoteArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RemoteArgs {
+    /// Core id of the calling origin, enrolled in delegate.json.
+    #[arg(long, global = true, default_value = "")]
+    pub origin: String,
+    /// Print JSON (always on; accepted for the origin's explicit calls).
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub verb: RemoteVerb,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteVerb {
+    /// Describe this host, its enrolment and allowed roles.
+    Hello,
+    /// Record a task's brief and session and return its launch command; the brief is on stdin.
+    Prepare {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        ws: String,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        cwd: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        /// The brief is a follow-up handed to an agent that is already running.
+        #[arg(long)]
+        handover: bool,
+    },
+    /// Bind a prepared task to the terminal the origin started for it.
+    Bind {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        terminal: String,
+    },
+    /// Compare the bound agent with what runs now.
+    Verify {
+        #[arg(long)]
+        task: String,
+    },
+    /// End and remove the bound agent's terminal, and only that one.
+    Kill {
+        #[arg(long)]
+        task: String,
+    },
+    /// The task's discovered harness session id.
+    Session {
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+    },
+    /// Outbox entries after a sequence number.
+    Drain {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        after: u64,
+    },
+    /// A chunk of an outbox entry's result or attachment.
+    Blob {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        item: String,
+        #[arg(long)]
+        offset: u64,
+        #[arg(long)]
+        len: u64,
+    },
+    /// Delete outbox entries up to a sequence number.
+    Ack {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        upto: u64,
+    },
+    /// Remove a finished task's host records.
+    Forget {
+        #[arg(long)]
+        task: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -586,6 +679,10 @@ pub struct TaskStart {
     /// Explicitly allow starting on a role whose subscription usage is exhausted or not signed in.
     #[arg(long)]
     pub allow_exhausted: bool,
+    /// Enrolled machine to run on. A qualified `--space machine/id` or a
+    /// remote workstream space names it already; rungs 4 and 5 are local only.
+    #[arg(long)]
+    pub on: Option<String>,
 }
 
 #[derive(Debug, Args)]

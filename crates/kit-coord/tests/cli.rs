@@ -287,7 +287,7 @@ fn federated_and_ambiguous_spaces_are_not_launched() {
     fs::write(&brief, "Work").unwrap();
     h.install_roles();
     for (id, spaces, expected) in [
-        ("remote/sp", json!([]), "remote_placement_unsupported"),
+        ("remote/sp", json!([]), "remote_not_enrolled"),
         ("sp", json!([{"id":"sp","name":"Remote","folder":"/remote","machine":"remote","tabs":[]}]), "remote_placement_unsupported"),
         ("sp", json!([]), "space_unavailable"),
         ("sp", json!([
@@ -305,6 +305,23 @@ fn federated_and_ambiguous_spaces_are_not_launched() {
         assert_eq!(h.journal(), before);
         assert!(!h.calls("hc").lines().any(|line| line.contains("\trun\t")));
     }
+}
+
+#[test]
+fn remote_verbs_answer_with_exactly_one_json_object_on_stdout() {
+    let h = Harness::new();
+    let args = ["remote", "hello", "--origin", "core-a", "--json"];
+    let inside = h.command(&args).env("HC_TERMINAL_ID", "t1").output().unwrap();
+    assert_eq!(inside.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&inside.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "remote_from_terminal");
+    assert!(inside.stderr.is_empty());
+    let unenrolled = h.run(&args);
+    assert_eq!(unenrolled.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&unenrolled.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "remote_not_enrolled");
+    assert!(h.calls("hc").is_empty());
+    assert!(h.journal().is_empty());
 }
 
 #[test]

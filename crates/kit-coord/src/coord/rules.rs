@@ -15,6 +15,9 @@ pub struct Facts {
     pub initialized: bool,
     pub entries: Vec<Entry>,
     pub working_since: BTreeMap<String, u64>,
+    /// The machines' reachability read together with `terms`; `None` while
+    /// unknown, when nothing is concluded about remote tasks.
+    pub reach: Option<super::remote::Reach>,
 }
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -157,6 +160,9 @@ impl<'a> Eval<'a> {
         let Some(address) = t.terminal.as_deref() else {
             return;
         };
+        if !self.host_trusted(t) {
+            return;
+        }
         let term = self.facts.terms.get(address);
         if self.lost_terminal(t, address, term) {
             return;
@@ -171,6 +177,43 @@ impl<'a> Eval<'a> {
             return;
         }
         self.silence(t, address, term);
+    }
+    /// Whether the facts about a remote task's host can be trusted now: it
+    /// is connected and reports its pinned core. A change is recorded once
+    /// per episode. An unreachable or unknown host is never taken as gone.
+    fn host_trusted(&mut self, t: &Task) -> bool {
+        let Some(host) = &t.host else {
+            return true;
+        };
+        let Some(reach) = &self.facts.reach else {
+            return false;
+        };
+        let state = reach.state(&host.machine, &host.core_id);
+        if state != t.host_state.as_deref().unwrap_or("connected") {
+            let summary = match state {
+                "connected" => format!("Host {} is connected again", host.machine),
+                "identity_mismatch" => format!(
+                    "Host {} does not report its pinned core; {} is retained, nothing is sent or ended",
+                    host.machine,
+                    t.id.as_str()
+                ),
+                _ => format!(
+                    "Host {} is unreachable; {} is retained until it reconnects",
+                    host.machine,
+                    t.id.as_str()
+                ),
+            };
+            append(
+                &mut self.out,
+                Some(&t.id),
+                Kind::TaskHost {
+                    machine: host.machine.clone(),
+                    state: state.into(),
+                    summary,
+                },
+            );
+        }
+        state == "connected"
     }
     /// A task that should have a live terminal of its own but has none goes
     /// dormant. Returns whether that is the case.
@@ -485,6 +528,8 @@ mod tests {
                     follows: None,
                     role_hash: String::new(),
                     brief_bytes: 0,
+                    host: None,
+                    usage: None,
                 },
             ),
             (
@@ -500,6 +545,7 @@ mod tests {
                     created_ms: 0,
                     session: None,
                     resumed: false,
+                    remote: None,
                 },
             ),
         ];
@@ -562,6 +608,7 @@ mod tests {
                         Kind::TaskProgress {
                             summary: "progress".into(),
                             attachments: vec![],
+                            remote: None,
                         },
                     ),
                 ],

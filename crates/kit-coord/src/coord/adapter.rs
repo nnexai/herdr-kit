@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,78 @@ use super::exec::{self, Captured};
 
 #[derive(Clone, Debug)]
 pub struct RunSpec {
+    /// The Herdr machine to start on; `None` starts on this core.
+    pub on: Option<String>,
     pub name: String,
     pub cwd: PathBuf,
     pub labels: Vec<(String, String)>,
     pub argv: Vec<String>,
+}
+
+/// A command that exited unsuccessfully, with the error kind hc reported
+/// (`{"error":{"kind":…}}`) when it reported one.
+#[derive(Debug)]
+pub struct HcError {
+    pub kind: Option<String>,
+    pub text: String,
+}
+impl std::fmt::Display for HcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "command failed: {}", self.text)
+    }
+}
+impl std::error::Error for HcError {}
+/// The hc error kind of a failed command, such as `unavailable` or `name_taken`.
+pub fn error_kind(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<HcError>().and_then(|h| h.kind.as_deref())
+}
+
+/// What `hc exec` reports about a program it ran, with both streams decoded.
+#[derive(Clone, Debug, Default)]
+pub struct ExecReply {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+/// Runs a program without a terminal on another machine. It is shareable
+/// across threads so remote work can run off the watcher's tick.
+pub trait Exec: Send + Sync {
+    fn exec(
+        &self,
+        machine: &str,
+        argv: &[String],
+        input: Option<&[u8]>,
+        seconds: u64,
+    ) -> Result<ExecReply>;
+}
+struct NoExec;
+impl Exec for NoExec {
+    fn exec(&self, _: &str, _: &[String], _: Option<&[u8]>, _: u64) -> Result<ExecReply> {
+        anyhow::bail!("remote execution is not available")
+    }
+}
+/// A machine added to this core, as `hc machine ls` or `hc ls` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    pub name: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    pub state: String,
+}
+/// This core's identity from `hc server status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+/// Terminal addresses of a listing, and the machines whose terminals it had to omit.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    pub terminals: Vec<String>,
+    pub unreachable: Vec<MachineInfo>,
 }
 
 #[derive(Debug)]
@@ -94,6 +163,13 @@ pub trait Hc {
     fn run(&self, spec: &RunSpec) -> Result<Term>;
     fn get(&self, terminal: &str) -> Result<Option<Term>>;
     fn list(&self, all: bool, label: Option<(&str, &str)>) -> Result<Vec<String>>;
+    /// [`Hc::list`] together with the machines it could not reach.
+    fn listing(&self, all: bool, label: Option<(&str, &str)>) -> Result<Listing> {
+        Ok(Listing {
+            terminals: self.list(all, label)?,
+            unreachable: Vec::new(),
+        })
+    }
     fn send(&self, terminal: &str, text: &str) -> Result<SendOutcome>;
     fn steer(&self, terminal: &str, text: &str) -> Result<SendOutcome> {
         let mut command = self.send_command(terminal, text);
@@ -105,6 +181,22 @@ pub trait Hc {
     fn kill(&self, terminal: &str) -> Result<()>;
     fn rm(&self, terminal: &str) -> Result<()>;
     fn events_command(&self) -> Command;
+    /// The runner of programs on other machines.
+    fn executor(&self) -> Arc<dyn Exec> {
+        Arc::new(NoExec)
+    }
+    /// The machines added to this core and their connection state.
+    fn machines(&self) -> Result<Vec<MachineInfo>> {
+        Ok(Vec::new())
+    }
+    /// This core's identity.
+    fn core(&self) -> Result<CoreInfo> {
+        anyhow::bail!("core identity is not available")
+    }
+    /// The installed hc version.
+    fn version(&self) -> Result<String> {
+        anyhow::bail!("hc version is not available")
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSnapshot {
@@ -153,13 +245,25 @@ fn execute(cmd: Command, seconds: u64) -> Result<Captured> {
 }
 /// Standard output of a command that must have succeeded.
 fn checked(result: Captured) -> Result<Vec<u8>> {
-    ensure!(
-        result.status.success(),
-        "command failed: {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(result.stdout)
+    if result.status.success() {
+        return Ok(result.stdout);
+    }
+    let kind = [&result.stdout, &result.stderr].iter().find_map(|bytes| {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()?
+            .pointer("/error/kind")?
+            .as_str()
+            .map(str::to_owned)
+    });
+    Err(HcError {
+        kind,
+        text: format!(
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ),
+    }
+    .into())
 }
 fn succeed(cmd: Command, seconds: u64) -> Result<()> {
     checked(execute(cmd, seconds)?).map(drop)
@@ -185,15 +289,67 @@ impl ProcHc {
         }
     }
     fn cmd(&self, verb: &str) -> Command {
-        let mut cmd = Command::new(&self.exe);
-        cmd.arg(verb).env_remove("HC_TERMINAL_ID");
-        cmd
+        hc_command(&self.exe, verb)
+    }
+}
+fn hc_command(exe: &std::path::Path, verb: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg(verb).env_remove("HC_TERMINAL_ID");
+    cmd
+}
+/// `hc exec --on <machine>`: the program's exit, decoded output, and limits hit.
+struct ProcExec {
+    exe: PathBuf,
+}
+impl Exec for ProcExec {
+    fn exec(
+        &self,
+        machine: &str,
+        argv: &[String],
+        input: Option<&[u8]>,
+        seconds: u64,
+    ) -> Result<ExecReply> {
+        ensure!(!argv.is_empty(), "empty exec argv");
+        let mut cmd = hc_command(&self.exe, "exec");
+        cmd.args(["--json", "--on", machine, "--timeout"])
+            .arg(seconds.to_string());
+        if input.is_some() {
+            cmd.arg("--stdin");
+        }
+        cmd.arg("--").args(argv);
+        #[derive(Deserialize)]
+        struct Reply {
+            code: Option<i32>,
+            #[serde(default)]
+            stdout: String,
+            #[serde(default)]
+            stderr: String,
+            #[serde(default)]
+            timed_out: bool,
+            #[serde(default)]
+            truncated: bool,
+        }
+        let captured = exec::run_input(cmd, "hc exec", seconds.saturating_add(15), input)?;
+        let reply: Reply = json(&checked(captured)?)?;
+        let decode = |s: &str| {
+            super::artifacts::decode_base64(s).context("hc exec output is not valid base64")
+        };
+        Ok(ExecReply {
+            code: reply.code,
+            stdout: decode(&reply.stdout)?,
+            stderr: decode(&reply.stderr)?,
+            timed_out: reply.timed_out,
+            truncated: reply.truncated,
+        })
     }
 }
 impl Hc for ProcHc {
     fn run(&self, spec: &RunSpec) -> Result<Term> {
         ensure!(!spec.argv.is_empty(), "empty run argv");
         let mut cmd = self.cmd("run");
+        if let Some(machine) = &spec.on {
+            cmd.args(["--on", machine]);
+        }
         cmd.args(["--json", "--name", &spec.name, "--cwd"])
             .arg(&spec.cwd)
             .args(["--no-parent", "--keep", "--bg"]);
@@ -228,9 +384,14 @@ impl Hc for ProcHc {
         Ok(Some(json(&checked(result)?)?))
     }
     fn list(&self, all: bool, label: Option<(&str, &str)>) -> Result<Vec<String>> {
+        Ok(self.listing(all, label)?.terminals)
+    }
+    fn listing(&self, all: bool, label: Option<(&str, &str)>) -> Result<Listing> {
         #[derive(Deserialize)]
         struct List {
             terminals: Vec<Address>,
+            #[serde(default)]
+            machines: Vec<MachineInfo>,
         }
         #[derive(Deserialize)]
         struct Address {
@@ -245,7 +406,10 @@ impl Hc for ProcHc {
             cmd.arg("--label").arg(format!("{key}={value}"));
         }
         let list: List = json_reply(cmd, 15)?;
-        Ok(list.terminals.into_iter().map(|t| t.address).collect())
+        Ok(Listing {
+            terminals: list.terminals.into_iter().map(|t| t.address).collect(),
+            unreachable: list.machines,
+        })
     }
     fn send(&self, terminal: &str, text: &str) -> Result<SendOutcome> {
         json_reply(self.send_command(terminal, text), 90)
@@ -277,6 +441,47 @@ impl Hc for ProcHc {
         let mut cmd = self.cmd("events");
         cmd.arg("--json");
         cmd
+    }
+    fn executor(&self) -> Arc<dyn Exec> {
+        Arc::new(ProcExec {
+            exe: self.exe.clone(),
+        })
+    }
+    fn machines(&self) -> Result<Vec<MachineInfo>> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Machines {
+            Wrapped { machines: Vec<MachineInfo> },
+            Bare(Vec<MachineInfo>),
+        }
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["machine", "ls", "--json"])
+            .env_remove("HC_TERMINAL_ID");
+        Ok(match json_reply(cmd, 15)? {
+            Machines::Wrapped { machines } | Machines::Bare(machines) => machines,
+        })
+    }
+    fn core(&self) -> Result<CoreInfo> {
+        #[derive(Deserialize)]
+        struct Status {
+            core: CoreInfo,
+        }
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(["server", "status", "--json"])
+            .env_remove("HC_TERMINAL_ID");
+        let status: Status = json_reply(cmd, 15)?;
+        Ok(status.core)
+    }
+    fn version(&self) -> Result<String> {
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("--version").env_remove("HC_TERMINAL_ID");
+        let out = checked(execute(cmd, 15)?)?;
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .trim()
+            .strip_prefix("hc ")
+            .unwrap_or(text.trim())
+            .to_owned())
     }
 }
 pub struct ProcApp {
@@ -321,6 +526,9 @@ pub mod fake {
         pub lists: RefCell<VecDeque<Result<Vec<String>>>>,
         pub sends: RefCell<VecDeque<Result<SendOutcome>>>,
         pub mutations: RefCell<VecDeque<Result<()>>>,
+        pub machine_list: RefCell<Vec<MachineInfo>>,
+        pub core_info: RefCell<Option<CoreInfo>>,
+        pub exec: RefCell<Option<Arc<dyn Exec>>>,
     }
     impl FakeHc {
         fn mutation(&self, call: String) -> Result<()> {
@@ -402,6 +610,22 @@ pub mod fake {
         }
         fn events_command(&self) -> Command {
             Command::new("false")
+        }
+        fn executor(&self) -> Arc<dyn Exec> {
+            self.exec.borrow().clone().unwrap_or_else(|| Arc::new(NoExec))
+        }
+        fn machines(&self) -> Result<Vec<MachineInfo>> {
+            self.calls.borrow_mut().push("machines".into());
+            Ok(self.machine_list.borrow().clone())
+        }
+        fn core(&self) -> Result<CoreInfo> {
+            self.core_info
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("unscripted core"))
+        }
+        fn version(&self) -> Result<String> {
+            Ok("0.1.23".into())
         }
     }
     #[derive(Default)]

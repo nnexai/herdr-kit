@@ -151,6 +151,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-aaaaaa-t1",
           "last_event_ms": 1800000500000,
           "model": null,
@@ -202,6 +204,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t1",
           "last_event_ms": 1800000050000,
           "model": null,
@@ -234,6 +238,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t2",
           "last_event_ms": 1800000001000,
           "model": null,
@@ -266,6 +272,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t4",
           "last_event_ms": 1800000001000,
           "model": null,
@@ -298,6 +306,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t3",
           "last_event_ms": 1800000000000,
           "model": null,
@@ -430,6 +440,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-aaaaaa-t1",
           "last_event_ms": 1800002400000,
           "model": null,
@@ -481,6 +493,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t1",
           "last_event_ms": 1800000050000,
           "model": null,
@@ -513,6 +527,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t2",
           "last_event_ms": 1800000001000,
           "model": null,
@@ -545,6 +561,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t4",
           "last_event_ms": 1800000001000,
           "model": null,
@@ -577,6 +595,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t3",
           "last_event_ms": 1800000000000,
           "model": null,
@@ -861,6 +881,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-aaaaaa-t1",
           "last_event_ms": 1800009800000,
           "model": null,
@@ -912,6 +934,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t1",
           "last_event_ms": 1800009400000,
           "model": null,
@@ -944,6 +968,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t2",
           "last_event_ms": 1800009500000,
           "model": null,
@@ -976,6 +1002,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t4",
           "last_event_ms": 1800009500000,
           "model": null,
@@ -1008,6 +1036,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t3",
           "last_event_ms": 1800009700000,
           "model": null,
@@ -1216,6 +1246,7 @@ call: hc get d1
 call: hc get p8
 call: hc get d1
 call: hc get d1
+call: hc get d1
 call: hc kill d1
 call: hc rm d1
 call: app ls
@@ -1359,6 +1390,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-aaaaaa-t1",
           "last_event_ms": 1800010520000,
           "model": null,
@@ -1410,6 +1443,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t1",
           "last_event_ms": 1800009400000,
           "model": null,
@@ -1442,6 +1477,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t2",
           "last_event_ms": 1800009500000,
           "model": null,
@@ -1474,6 +1511,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t4",
           "last_event_ms": 1800009500000,
           "model": null,
@@ -1506,6 +1545,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t3",
           "last_event_ms": 1800009700000,
           "model": null,
@@ -1660,6 +1701,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-aaaaaa-t1",
           "last_event_ms": 1800010640000,
           "model": null,
@@ -1707,6 +1750,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t1",
           "last_event_ms": 1800010820000,
           "model": null,
@@ -1739,6 +1784,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t2",
           "last_event_ms": 1800010700000,
           "model": null,
@@ -1771,6 +1818,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t4",
           "last_event_ms": 1800009500000,
           "model": null,
@@ -1803,6 +1852,8 @@ board: {
         {
           "brief_path": "<root>/brief",
           "harness": "omp",
+          "host": "local",
+          "host_state": "connected",
           "id": "ws-bbbbbb-t3",
           "last_event_ms": 1800009700000,
           "model": null,
@@ -1886,7 +1937,7 @@ None
 ## Open questions
 
 state: {
-  "fold_version": 9,
+  "fold_version": 11,
   "last_seq": 156,
   "last_ts_ms": 1800039801000,
   "workstreams": {
@@ -1986,6 +2037,7 @@ state: {
       ],
       "last_activity_seq": 71,
       "reported_seq": 95,
+      "reconciled_result_seq": null,
       "request": null,
       "follows": null,
       "role_hash": "",
@@ -1994,7 +2046,11 @@ state: {
       "rating": "good",
       "turns": 2,
       "person_turns": 0,
-      "working_ms": 0
+      "working_ms": 0,
+      "host": null,
+      "remote": null,
+      "remote_seq": 0,
+      "host_state": null
     },
     "ws-bbbbbb-t1": {
       "id": "ws-bbbbbb-t1",
@@ -2039,6 +2095,7 @@ state: {
       "last_nudge": null,
       "last_activity_seq": 18,
       "reported_seq": null,
+      "reconciled_result_seq": null,
       "request": null,
       "follows": null,
       "role_hash": "",
@@ -2047,7 +2104,11 @@ state: {
       "rating": null,
       "turns": 2,
       "person_turns": 1,
-      "working_ms": 0
+      "working_ms": 0,
+      "host": null,
+      "remote": null,
+      "remote_seq": 0,
+      "host_state": null
     },
     "ws-bbbbbb-t2": {
       "id": "ws-bbbbbb-t2",
@@ -2092,6 +2153,7 @@ state: {
       "last_nudge": null,
       "last_activity_seq": 21,
       "reported_seq": null,
+      "reconciled_result_seq": null,
       "request": null,
       "follows": null,
       "role_hash": "",
@@ -2100,7 +2162,11 @@ state: {
       "rating": null,
       "turns": 1,
       "person_turns": 0,
-      "working_ms": 0
+      "working_ms": 0,
+      "host": null,
+      "remote": null,
+      "remote_seq": 0,
+      "host_state": null
     },
     "ws-bbbbbb-t3": {
       "id": "ws-bbbbbb-t3",
@@ -2145,6 +2211,7 @@ state: {
       "last_nudge": null,
       "last_activity_seq": 0,
       "reported_seq": null,
+      "reconciled_result_seq": null,
       "request": null,
       "follows": null,
       "role_hash": "",
@@ -2153,7 +2220,11 @@ state: {
       "rating": null,
       "turns": 0,
       "person_turns": 0,
-      "working_ms": 0
+      "working_ms": 0,
+      "host": null,
+      "remote": null,
+      "remote_seq": 0,
+      "host_state": null
     },
     "ws-bbbbbb-t4": {
       "id": "ws-bbbbbb-t4",
@@ -2201,6 +2272,7 @@ state: {
       "last_nudge": null,
       "last_activity_seq": 24,
       "reported_seq": null,
+      "reconciled_result_seq": null,
       "request": null,
       "follows": null,
       "role_hash": "",
@@ -2209,7 +2281,11 @@ state: {
       "rating": null,
       "turns": 1,
       "person_turns": 0,
-      "working_ms": 0
+      "working_ms": 0,
+      "host": null,
+      "remote": null,
+      "remote_seq": 0,
+      "host_state": null
     }
   },
   "resources": [

@@ -72,6 +72,22 @@ pub fn apply(s: &mut State, e: &Entry) {
         .and_then(|id| s.tasks.get(id))
         .and_then(|t| t.blocked.as_ref())
         .map(|item| item.seq);
+    // An ingested host entry is consumed even when its projection is refused,
+    // so it is never ingested twice.
+    if let Kind::TaskReported {
+        remote: Some(r), ..
+    }
+    | Kind::TaskProgress {
+        remote: Some(r), ..
+    }
+    | Kind::TaskNote {
+        remote: Some(r), ..
+    } = &kind
+    {
+        if let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) {
+            t.remote_seq = t.remote_seq.max(r.seq);
+        }
+    }
     project(s, e, kind);
     if let Some((id, episode_seq)) = e.task.as_ref().zip(prior_episode) {
         close_episode_questions(s, e, id, episode_seq);
@@ -222,6 +238,8 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             follows,
             role_hash,
             brief_bytes,
+            host,
+            usage: _,
         } => {
             let (Some(id), Some(ws_id)) = (&e.task, &e.ws) else {
                 anomaly(s, e, "task or workstream missing");
@@ -283,6 +301,10 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     person_turns: 0,
                     working_ms: 0,
                     attachments: Vec::new(),
+                    host,
+                    remote: None,
+                    remote_seq: 0,
+                    host_state: None,
                 },
             );
         }
@@ -296,6 +318,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             created_ms,
             session,
             resumed: _,
+            remote,
         } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
@@ -334,6 +357,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             t.pid = pid;
             t.created_ms = Some(created_ms);
             t.session = session;
+            t.remote = remote;
         }
         Kind::TaskLaunchDetails {
             terminal,
@@ -388,6 +412,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             summary,
             result,
             attachments,
+            remote: _,
         } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
@@ -455,6 +480,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
         Kind::TaskProgress {
             summary,
             attachments,
+            remote: _,
         } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
@@ -623,6 +649,13 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 item.reminders = item.reminders.saturating_add(1);
                 item.last_reminded_ms = e.ts_ms;
             }
+        }
+        Kind::TaskHost { state, .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.host_state = (state != "connected").then_some(state);
         }
         Kind::TaskNote { .. } => {
             if !e.task.as_ref().is_some_and(|id| s.tasks.contains_key(id)) {

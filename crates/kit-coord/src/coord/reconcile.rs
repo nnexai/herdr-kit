@@ -1,13 +1,15 @@
 //! Periodic reconciliation of journal intents and external resources.
 use super::{
     Ctx,
-    adapter::{AppSnapshot, AppSpace, Term},
+    adapter::{AppSnapshot, AppSpace, Term, error_kind},
     git,
     ids::{TaskId, WsId},
     journal::{Journal, Locked},
-    kinds::{Actor, Check, Entry, Kind, ResType, SessionRef},
+    kinds::{Actor, Check, Entry, Kind, ResType, ResourceRef, SessionRef},
     launch,
     release::{self, Mode},
+    remote::{self, Host, Machines, Reach},
+    remote_place,
     rules::Facts,
     state::{Intent, ResourceRec, State, TaskState, WsState},
 };
@@ -19,16 +21,22 @@ use std::path::Path;
 /// An intent older than this was not completed by the command that recorded it.
 const STALE_INTENT_MS: u64 = 120_000;
 
+/// Whether an intent is a tab in a remote machine's space.
+fn remote_intent(i: &Intent) -> bool {
+    i.r.r#type == ResType::Tab && i.r.space.as_deref().is_some_and(|s| s.contains('/'))
+}
+
 pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>> {
     let before = j.last_seq()?;
-    refresh_terminals(ctx, facts)?;
+    refresh_terminals(ctx, facts, &j.read_state()?)?;
     let app = ctx.app.ls().ok();
     let history = j.read_after(0)?;
     let mut lock = j.lock()?;
     let state = lock.state().clone();
-    for intent in state.intents.values().filter(|i| {
+    let stale = |i: &&Intent| ctx.now().saturating_sub(i.ts_ms) >= STALE_INTENT_MS;
+    for intent in state.intents.values().filter(stale).filter(|i| {
         (i.ws.is_some() || !matches!(i.r.r#type, ResType::Space | ResType::Tab))
-            && ctx.now().saturating_sub(i.ts_ms) >= STALE_INTENT_MS
+            && !remote_intent(i)
     }) {
         settle_intent(ctx, &mut lock, intent, &facts.terms, app.as_ref(), &history)?;
     }
@@ -36,6 +44,8 @@ pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>
     release_removed_worktrees(ctx, &mut lock, &state)?;
     release_gone_resources(ctx, &mut lock, &state, app.as_ref())?;
     drop(lock);
+    // Remote work talks to hosts, so it never holds the journal lock while waiting.
+    remote_pass(ctx, j, &state, facts, app.as_ref());
     if let Some(app) = &app {
         for rec in state.resources.iter().filter(|r| r.owned && !r.released) {
             match rec.r.r#type {
@@ -74,17 +84,89 @@ fn note(
     Ok(())
 }
 
-fn refresh_terminals(ctx: &Ctx, facts: &mut Facts) -> Result<()> {
-    let addresses = ctx.hc.list(true, Some(("coord.managed", "1")))?;
+/// Managed terminals and machine reachability, read together. Local terminals
+/// are kept; a remote one only when it is this origin's delegate on an
+/// enrolled machine for a task the journal places there. Anything else is
+/// never adopted, messaged or ended.
+fn refresh_terminals(ctx: &Ctx, facts: &mut Facts, state: &State) -> Result<()> {
+    let listing = ctx.hc.listing(true, Some(("coord.managed", "1")))?;
+    let machines = Machines::load(&ctx.paths).unwrap_or_else(|e| {
+        eprintln!("watch reconcile: {e:#}");
+        Machines::default()
+    });
+    let origin = if machines.machines.is_empty() {
+        None
+    } else {
+        ctx.hc.core().ok().map(|c| c.id)
+    };
+    let mut reach = if machines.machines.is_empty() {
+        Some(Reach::default())
+    } else {
+        Reach::read(ctx).ok()
+    };
+    for m in &listing.unreachable {
+        if let Some(r) = &mut reach {
+            r.machines
+                .entry(m.name.clone())
+                .and_modify(|known| known.state = m.state.clone())
+                .or_insert_with(|| m.clone());
+        }
+    }
     let mut terms = BTreeMap::new();
-    for address in addresses {
-        if let Some(term) = ctx.hc.get(&address)? {
+    for address in listing.terminals {
+        let Some(machine) = remote::machine_of(&address) else {
+            if let Some(term) = ctx.hc.get(&address)? {
+                terms.insert(address, term);
+            }
+            continue;
+        };
+        let (Some(origin), true) = (&origin, machines.machines.contains_key(machine)) else {
+            continue;
+        };
+        let term = match ctx.hc.get(&address) {
+            Ok(Some(term)) => term,
+            Ok(None) => continue,
+            Err(e) => {
+                if error_kind(&e) == Some("unavailable") {
+                    if let Some(m) = reach.as_mut().and_then(|r| r.machines.get_mut(machine)) {
+                        m.state = "unreachable".into();
+                    }
+                }
+                continue;
+            }
+        };
+        if ours(state, origin, &address, &term) {
             terms.insert(address, term);
         }
     }
     facts.terms = terms;
+    facts.reach = reach;
     facts.initialized = true;
     Ok(())
+}
+
+/// Whether a remote terminal is this origin's delegate for a task whose
+/// terminal, or pending tab intent, it is.
+fn ours(state: &State, origin: &str, address: &str, term: &Term) -> bool {
+    let Some(task) = term
+        .label("coord.task")
+        .and_then(|t| TaskId::parse(t).ok())
+    else {
+        return false;
+    };
+    term.managed()
+        && term.label("coord.role") == Some("delegate")
+        && term.label("coord.origin") == Some(origin)
+        && (state
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.terminal.as_deref() == Some(address))
+            || state.intents.values().any(|i| {
+                remote_intent(i)
+                    && i.task.as_ref() == Some(&task)
+                    && i.r.space.as_deref().and_then(remote::machine_of)
+                        == remote::machine_of(address)
+            }))
 }
 
 /// Records a stale intent as created when its resource exists, as never created otherwise.
@@ -98,6 +180,7 @@ fn settle_intent(
 ) -> Result<()> {
     let runs_task = |t: &Term| {
         t.managed()
+            && remote::machine_of(&t.address).is_none()
             && intent
                 .task
                 .as_ref()
@@ -210,6 +293,7 @@ fn settle_intent(
             created_ms: term.created_ms,
             session,
             resumed: false,
+            remote: None,
         },
     )
 }
@@ -281,7 +365,7 @@ fn discover_sessions(ctx: &Ctx, lock: &mut Locked<'_>, state: &State) -> Result<
         let (Some(session), Some(cwd)) = (&task.session, &task.cwd) else {
             continue;
         };
-        if session.id.is_some() || task.state == TaskState::Closed {
+        if session.id.is_some() || task.state == TaskState::Closed || task.host.is_some() {
             continue;
         }
         let matcher = launch::task_session_matcher(&ctx.paths, &task.id, Some(&task.brief));
@@ -360,23 +444,26 @@ fn release_gone_resources(
     app: Option<&AppSnapshot>,
 ) -> Result<()> {
     // Coordinator space and tab identities are retained for lifecycle restarts.
+    // A remote tab is judged by its host in the remote pass.
     for rec in state.resources.iter().filter(|r| {
         (r.ws.is_some() || !matches!(r.r.r#type, ResType::Space | ResType::Tab))
             && r.owned
             && !r.released
             && r.r.r#type != ResType::Worktree
+            && remote::machine_of(&r.r.name).is_none()
     }) {
+        // One resource that cannot be checked now leaves the others to be checked.
         let gone = match rec.r.r#type {
-            ResType::Tab => ctx.hc.get(&rec.r.name)?.is_none(),
-            ResType::Space => app.is_some_and(|a| a.space(&rec.r.name).is_none()),
+            ResType::Tab => ctx.hc.get(&rec.r.name).map(|t| t.is_none()),
+            ResType::Space => Ok(app.is_some_and(|a| a.space(&rec.r.name).is_none())),
             ResType::Branch => match &rec.r.repo {
-                Some(repo) => !git::branch_exists(repo, &rec.r.name)?,
-                None => false,
+                Some(repo) => git::branch_exists(repo, &rec.r.name).map(|e| !e),
+                None => Ok(false),
             },
-            ResType::Worktree => false,
+            ResType::Worktree => Ok(false),
         };
-        if gone {
-            note(
+        match gone {
+            Ok(true) => note(
                 ctx,
                 lock,
                 &rec.ws,
@@ -386,10 +473,185 @@ fn release_gone_resources(
                     name: rec.r.name.clone(),
                     note: Some("gone".into()),
                 },
-            )?;
+            )?,
+            Ok(false) => {}
+            Err(e) => eprintln!("watch reconcile: {}: {e:#}", rec.r.name),
         }
     }
     Ok(())
+}
+
+/// The pinned host of each enrolled machine that is connected now.
+fn hosts(ctx: &Ctx, facts: &Facts) -> BTreeMap<String, Host> {
+    let (Some(reach), Ok(machines)) = (&facts.reach, Machines::load(&ctx.paths)) else {
+        return BTreeMap::new();
+    };
+    machines
+        .machines
+        .iter()
+        .filter_map(|(name, enrolled)| {
+            Host::pinned(ctx, name, enrolled, reach)
+                .ok()
+                .map(|h| (name.clone(), h))
+        })
+        .collect()
+}
+
+/// Remote intents, gone remote tabs and remote sessions, each only against
+/// a connected host that reports its pinned core. An unreachable host
+/// leaves everything as it is; a failure leaves only that item.
+fn remote_pass(ctx: &Ctx, j: &Journal, state: &State, facts: &Facts, app: Option<&AppSnapshot>) {
+    let hosts = hosts(ctx, facts);
+    if hosts.is_empty() {
+        return;
+    }
+    let host_of = |machine: Option<&str>, core_id: Option<&str>| {
+        machine
+            .and_then(|m| hosts.get(m))
+            .filter(|h| core_id.is_none_or(|c| c == h.core_id))
+    };
+    for intent in state.intents.values().filter(|i| {
+        remote_intent(i) && ctx.now().saturating_sub(i.ts_ms) >= STALE_INTENT_MS
+    }) {
+        let machine = intent.r.space.as_deref().and_then(remote::machine_of);
+        let pinned = intent
+            .task
+            .as_ref()
+            .and_then(|id| state.tasks.get(id))
+            .and_then(|t| t.host.as_ref())
+            .map(|h| h.core_id.as_str());
+        if let Some(host) = host_of(machine, pinned) {
+            if let Err(e) = settle_remote_intent(ctx, j, state, host, intent, facts, app) {
+                eprintln!("watch reconcile: remote intent {}: {e:#}", intent.seq);
+            }
+        }
+    }
+    for rec in state.resources.iter().filter(|r| {
+        r.owned && !r.released && r.r.r#type == ResType::Tab && remote::machine_of(&r.r.name).is_some()
+    }) {
+        let Some(task) = rec.task.as_ref().and_then(|id| state.tasks.get(id)) else {
+            continue;
+        };
+        let Some(host) = host_of(
+            remote::machine_of(&rec.r.name),
+            task.host.as_ref().map(|h| h.core_id.as_str()),
+        ) else {
+            continue;
+        };
+        match host.verify(task.id.as_str()) {
+            Ok(v) if v.state == "missing" => {
+                let released = Kind::ResReleased {
+                    r#type: ResType::Tab,
+                    name: rec.r.name.clone(),
+                    note: Some(format!("gone on {} ({})", host.machine, host.core_id)),
+                };
+                if let Err(e) = j
+                    .lock()
+                    .and_then(|mut l| note(ctx, &mut l, &rec.ws, &rec.task, released))
+                {
+                    eprintln!("watch reconcile: {}: {e:#}", rec.r.name);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("watch reconcile: {}: {e:#}", rec.r.name),
+        }
+    }
+    for task in state.tasks.values().filter(|t| {
+        t.state != TaskState::Closed
+            && t.remote.is_some()
+            && t.session.as_ref().is_some_and(|s| s.id.is_none())
+    }) {
+        let Some(host) = host_of(
+            task.host.as_ref().map(|h| h.machine.as_str()),
+            task.host.as_ref().map(|h| h.core_id.as_str()),
+        ) else {
+            continue;
+        };
+        let found = remote_place::session(host, &task.id, task.session.clone(), 0)
+            .filter(|s| s.id.is_some());
+        if let Some(session) = found {
+            let entry = Kind::TaskSession { session };
+            if let Err(e) = j.lock().and_then(|mut l| {
+                note(ctx, &mut l, &Some(task.ws.clone()), &Some(task.id.clone()), entry)
+            }) {
+                eprintln!("watch reconcile: {}: {e:#}", task.id.as_str());
+            }
+        }
+    }
+}
+
+/// A remote tab intent: the agent the origin's run started is bound and
+/// recorded as started without another run; with no such agent and no
+/// binding on the host, the launch never happened and the intent is released.
+fn settle_remote_intent(
+    ctx: &Ctx,
+    j: &Journal,
+    state: &State,
+    host: &Host,
+    intent: &Intent,
+    facts: &Facts,
+    app: Option<&AppSnapshot>,
+) -> Result<()> {
+    let (Some(id), Some(ws), Some(space)) = (&intent.task, &intent.ws, intent.r.space.as_deref())
+    else {
+        return Ok(());
+    };
+    let matching = facts.terms.values().find(|t| {
+        remote::machine_of(&t.address) == Some(host.machine.as_str())
+            && t.live()
+            && t.label("coord.task") == Some(id.as_str())
+            && t.label("coord.ws") == Some(ws.as_str())
+            && t.label("coord.origin") == Some(host.origin.as_str())
+            && t.label("herdr.space") == Some(remote::local_of(space))
+    });
+    let Some(term) = matching else {
+        return match host.verify(id.as_str()) {
+            Err(e) if matches!(remote::refusal(&e), Some("not_bound" | "not_prepared")) => {
+                let mut lock = j.lock()?;
+                if lock.state().intents.contains_key(&intent.seq) {
+                    abandon_intent(ctx, &mut lock, intent)?;
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+            Ok(_) => Ok(()),
+        };
+    };
+    let t = state.tasks.get(id).filter(|t| t.state == TaskState::Placed);
+    let (Some(t), Some(cwd)) = (t, state.workstreams.get(ws).and_then(|w| w.cwd.clone())) else {
+        return Ok(());
+    };
+    let input = std::fs::read(&t.brief)?;
+    let start = remote_place::recover(host, t, &cwd, &input, term)?;
+    let mut lock = j.lock()?;
+    if !lock.state().intents.contains_key(&intent.seq) {
+        return Ok(());
+    }
+    let mut tab = ResourceRef::new(ResType::Tab, term.address.clone());
+    tab.space = Some(space.to_owned());
+    tab.tab = app
+        .and_then(|a| a.tab_of(&term.address))
+        .map(|(_, t)| t.id.clone());
+    let tab_id = tab.tab.clone();
+    note(ctx, &mut lock, &intent.ws, &intent.task, Kind::ResCreated(tab))?;
+    note(
+        ctx,
+        &mut lock,
+        &intent.ws,
+        &intent.task,
+        Kind::TaskStarted {
+            terminal: term.address.clone(),
+            tab: tab_id,
+            tab_name: t.title.clone(),
+            space: space.to_owned(),
+            cwd,
+            pid: term.pid,
+            created_ms: term.created_ms,
+            session: start.1,
+            resumed: false,
+            remote: Some(start.0),
+        },
+    )
 }
 
 /// Restores the space name and reports person terminals appearing in or leaving it.
@@ -552,6 +814,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 0,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (
@@ -567,6 +831,7 @@ mod tests {
                             created_ms: 1,
                             session: Some(session),
                             resumed: false,
+                            remote: None,
                         },
                     ),
                 ],
@@ -776,6 +1041,8 @@ mod tests {
                                 follows: None,
                                 role_hash: String::new(),
                                 brief_bytes: 0,
+                                host: None,
+                                usage: None,
                             },
                         ),
                         (Some(ws.clone()), Some(task.clone()), Kind::ResIntent(space)),
@@ -1048,6 +1315,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 0,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (
@@ -1063,6 +1332,7 @@ mod tests {
                             created_ms: 1,
                             session: Some(session),
                             resumed: false,
+                            remote: None,
                         },
                     ),
                 ],

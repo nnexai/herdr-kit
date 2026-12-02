@@ -15,8 +15,43 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-fn refuse(code: &'static str, msg: impl Into<String>) -> anyhow::Error {
+pub(super) fn refuse(code: &'static str, msg: impl Into<String>) -> anyhow::Error {
     error::refused(code, msg)
+}
+/// Refuse a role whose subscription is exhausted or not signed in; the
+/// caller skips this when the person allowed it.
+pub(super) fn usage_gate(
+    role: &str,
+    provider: &str,
+    status: kit_core::usage::resolve::RoleUsageStatus,
+    window: Option<&str>,
+    resets_in_s: Option<u64>,
+    resets_at_ms: Option<u64>,
+) -> Result<()> {
+    use kit_core::usage::resolve::RoleUsageStatus;
+    match status {
+        RoleUsageStatus::Exhausted => {
+            let window = window.unwrap_or("unknown");
+            let reset = match (resets_in_s, resets_at_ms) {
+                (Some(secs), Some(at)) => format!("resets_in_s={secs}, resets_at_ms={at}"),
+                (None, Some(at)) => format!("resets_at_ms={at}"),
+                _ => "reset time unknown".into(),
+            };
+            Err(refuse(
+                "subscription_exhausted",
+                format!(
+                    "role '{role}' subscription '{provider}' is exhausted (window={window}, {reset}); wait for reset, choose a fallback role, or pass --allow-exhausted"
+                ),
+            ))
+        }
+        RoleUsageStatus::NotSignedIn => Err(refuse(
+            "subscription_not_signed_in",
+            format!(
+                "role '{role}' subscription '{provider}' is not signed in; sign in, choose a fallback role, or pass --allow-exhausted"
+            ),
+        )),
+        RoleUsageStatus::Ok | RoleUsageStatus::Warning | RoleUsageStatus::Unknown => Ok(()),
+    }
 }
 pub fn role_hash(role: &role::Role) -> Result<String> {
     let text = match &role.source {
@@ -28,7 +63,7 @@ pub fn role_hash(role: &role::Role) -> Result<String> {
     };
     Ok(format!("{:x}", Sha256::digest(text))[..12].to_owned())
 }
-fn append(
+pub(super) fn append(
     ctx: &Ctx,
     c: &Caller,
     ws: Option<WsId>,
@@ -41,7 +76,7 @@ fn append(
         .append(&c.actor(), ctx.now(), vec![(ws, task, kind)])?;
     Ok(json!({"seq":entries[0].seq}))
 }
-fn read_brief(path: &Path) -> Result<String> {
+pub(super) fn read_brief(path: &Path) -> Result<String> {
     let mut text = String::new();
     if path == Path::new("-") {
         io::stdin().take(1_048_577).read_to_string(&mut text)?;
@@ -65,7 +100,7 @@ pub(super) fn send_guard(term: &super::adapter::Term) -> Result<()> {
     }
     Ok(())
 }
-fn launch_failed(
+pub(super) fn launch_failed(
     ctx: &Ctx,
     j: &Journal,
     c: &Caller,
@@ -182,7 +217,7 @@ pub fn ws_list(ctx: &Ctx, all: bool) -> Result<Value> {
 
 /// Where a rung places the task, with the arguments only that rung accepts.
 #[derive(Clone, Copy)]
-enum Target<'a> {
+pub(super) enum Target<'a> {
     /// Rung 1: continue a previous task's session.
     Session,
     /// Rung 2: another tab in the workstream's space.
@@ -224,7 +259,7 @@ impl<'a> Target<'a> {
 }
 
 /// Every rung below the chosen one must be rejected with a reason.
-fn rejected_rungs(a: &cli::TaskStart) -> Result<Vec<Rejected>> {
+pub(super) fn rejected_rungs(a: &cli::TaskStart) -> Result<Vec<Rejected>> {
     if !(1..=5).contains(&a.rung) || a.reason.trim().is_empty() {
         return Err(refuse("rung_arguments", "rung and reason required"));
     }
@@ -258,7 +293,7 @@ fn rejected_rungs(a: &cli::TaskStart) -> Result<Vec<Rejected>> {
 }
 
 /// The task whose session `--session-of` continues.
-fn predecessor(state: &State, ws: &WsId, a: &cli::TaskStart) -> Result<Option<Task>> {
+pub(super) fn predecessor(state: &State, ws: &WsId, a: &cli::TaskStart) -> Result<Option<Task>> {
     let Some(id) = &a.session_of else {
         return Ok(None);
     };
@@ -281,7 +316,7 @@ fn predecessor(state: &State, ws: &WsId, a: &cli::TaskStart) -> Result<Option<Ta
 }
 
 /// The explicit `--follows` relation, or a follow-up of the continued session.
-fn followed_task(
+pub(super) fn followed_task(
     state: &State,
     a: &cli::TaskStart,
     previous: Option<&Task>,
@@ -311,7 +346,7 @@ fn followed_task(
 }
 
 /// The task's terminal while its recorded agent process is still running there.
-fn live_terminal(ctx: &Ctx, task: &Task) -> Result<Option<Term>> {
+pub(super) fn live_terminal(ctx: &Ctx, task: &Task) -> Result<Option<Term>> {
     let Some(address) = &task.terminal else {
         return Ok(None);
     };
@@ -328,7 +363,7 @@ fn live_terminal(ctx: &Ctx, task: &Task) -> Result<Option<Term>> {
 
 /// Only a managed terminal that is labelled for the task and recorded as its
 /// owned tab may receive coordinator input.
-fn owns_terminal(state: &State, term: &Term, task: &TaskId) -> bool {
+pub(super) fn owns_terminal(state: &State, term: &Term, task: &TaskId) -> bool {
     term.managed()
         && term.label("coord.task") == Some(task.as_str())
         && state.resources.iter().any(|r| {
@@ -583,6 +618,11 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
     let snapshot = ctx.app.ls()?;
     let input = read_brief(&a.brief)?;
     let j = ctx.journal()?;
+    if let Some(remote) =
+        super::remote_place::target(&snapshot, target, &j.read_state()?, &ws, a)?
+    {
+        return super::remote_place::task_start(ctx, c, a, &rejected, &snapshot, &input, remote);
+    }
     let mut l = j.lock()?;
     let state = l.state();
     let w = state
@@ -616,38 +656,18 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
         ctx.now(),
     );
     if !a.allow_exhausted {
-        use kit_core::usage::resolve::RoleUsageStatus;
         let provider_name = role_usage
             .provider
             .map(|p| format!("{p:?}").to_ascii_lowercase())
             .unwrap_or_else(|| "unknown".into());
-        match role_usage.status {
-            RoleUsageStatus::Exhausted => {
-                let window = role_usage.blocking_window.as_deref().unwrap_or("unknown");
-                let reset = match (role_usage.resets_in_s, role_usage.resets_at_ms) {
-                    (Some(secs), Some(at)) => format!("resets_in_s={secs}, resets_at_ms={at}"),
-                    (None, Some(at)) => format!("resets_at_ms={at}"),
-                    _ => "reset time unknown".into(),
-                };
-                return Err(refuse(
-                    "subscription_exhausted",
-                    format!(
-                        "role '{}' subscription '{}' is exhausted (window={}, {}); wait for reset, choose a fallback role, or pass --allow-exhausted",
-                        role.name, provider_name, window, reset
-                    ),
-                ));
-            }
-            RoleUsageStatus::NotSignedIn => {
-                return Err(refuse(
-                    "subscription_not_signed_in",
-                    format!(
-                        "role '{}' subscription '{}' is not signed in; sign in, choose a fallback role, or pass --allow-exhausted",
-                        role.name, provider_name
-                    ),
-                ));
-            }
-            RoleUsageStatus::Ok | RoleUsageStatus::Warning | RoleUsageStatus::Unknown => {}
-        }
+        usage_gate(
+            &role.name,
+            &provider_name,
+            role_usage.status,
+            role_usage.blocking_window.as_deref(),
+            role_usage.resets_in_s,
+            role_usage.resets_at_ms,
+        )?;
     }
     let usage_out = json!({
         "resolved_model": resolved_model,
@@ -793,6 +813,8 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
         follows,
         role_hash,
         brief_bytes: input.len() as u64,
+        host: None,
+        usage: None,
     })];
     let adopted = state.resources.iter().any(|r| {
         r.r.r#type == ResType::Space
@@ -848,6 +870,7 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
                     created_ms: term.created_ms,
                     session: session.clone(),
                     resumed: true,
+                    remote: None,
                 }),
                 entry(Kind::TaskSent {
                     message: brief_path,
@@ -951,6 +974,7 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
             created_ms: term.created_ms,
             session: plan.session.clone(),
             resumed: previous.is_some(),
+            remote: None,
         }));
         j.lock()?.append(&c.actor(), ctx.now(), entries)?;
         Ok(())
@@ -992,6 +1016,9 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
     if t.state == TaskState::Closed {
         return Err(refuse("task_closed", "task is closed"));
     }
+    if t.host.is_some() {
+        return super::remote_place::task_send(ctx, c, &j, &state, t, text);
+    }
     let space = t.space.as_deref().ok_or_else(|| refuse("no_space", "task has no space"))?;
     unqualified(space)?;
     if let Some(terminal) = t.terminal.as_deref() {
@@ -1006,7 +1033,7 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
     match live_terminal(ctx, t)? {
         Some(term) => {
             live_destination(&state, &term, t, space)?;
-            send_to_terminal(ctx, c, &j, t, &term, &path, &message)
+            send_to_terminal(ctx, c, &j, t, &term, &path, &message, &|| Ok(()))
         }
         None => resume_with_message(ctx, c, &j, &state, t, path, message),
     }
@@ -1014,8 +1041,10 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
 
 /// Deliver to the task's running agent: steer a working steering-enabled turn
 /// (OMP or steering-enabled Antigravity CLI), otherwise start a new turn once
-/// the agent is ready for one.
-fn send_to_terminal(
+/// the agent is ready for one. `verify` confirms the agent's identity last,
+/// right before the send is recorded and made.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn send_to_terminal(
     ctx: &Ctx,
     c: &Caller,
     j: &Journal,
@@ -1023,6 +1052,7 @@ fn send_to_terminal(
     term: &Term,
     path: &Path,
     message: &str,
+    verify: &dyn Fn() -> Result<()>,
 ) -> Result<Value> {
     let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
     let _terminal_guard = ctx.terminal_lock(&term.address)?;
@@ -1049,6 +1079,7 @@ fn send_to_terminal(
     if !steered {
         send_guard(term)?;
     }
+    verify()?;
     fs::write(path, message)?;
     let mut l = j.lock()?;
     let current = l
@@ -1209,6 +1240,7 @@ fn resume_with_message(
                 created_ms: term.created_ms,
                 session: plan.session.clone(),
                 resumed: true,
+                remote: None,
             }),
             entry(Kind::TaskSent {
                 message: path.clone(),
@@ -1350,6 +1382,7 @@ pub fn report(
         cli::ReportKind::Progress => Kind::TaskProgress {
             summary: summary.into(),
             attachments: staged.attachments,
+            remote: None,
         },
         _ => Kind::TaskReported {
             outcome: match outcome {
@@ -1361,6 +1394,7 @@ pub fn report(
             summary: summary.into(),
             result,
             attachments: staged.attachments,
+            remote: None,
         },
     };
     let entries = l.append(&c.actor(), ctx.now(), vec![(Some(ws), Some(id), kind)])?;
@@ -1382,7 +1416,10 @@ pub fn note(ctx: &Ctx, c: &Caller, text: &str) -> Result<Value> {
     let entries = l.append(
         &c.actor(),
         ctx.now(),
-        vec![(Some(ws), Some(id), Kind::TaskNote { text: text.into() })],
+        vec![(Some(ws), Some(id), Kind::TaskNote {
+                text: text.into(),
+                remote: None,
+            })],
     )?;
     Ok(json!({"seq":entries[0].seq}))
 }
@@ -1655,6 +1692,7 @@ mod tests {
             follows: None,
             relation: None,
             allow_exhausted: false,
+            on: None,
         };
         assert_eq!(
             error::exit_of(&task_start(&ctx, &person(), &a).unwrap_err()),
@@ -1722,6 +1760,8 @@ mod tests {
                         follows: None,
                         role_hash: String::new(),
                         brief_bytes: 0,
+                        host: None,
+                        usage: None,
                     },
                 )],
             )
@@ -1795,6 +1835,7 @@ mod placement_failure_tests {
             follows: None,
             relation: None,
             allow_exhausted: false,
+            on: None,
         };
         assert!(task_start(&ctx, &c, &a).is_err());
         let j = Journal::open(&ctx.paths).unwrap();
@@ -2073,6 +2114,7 @@ mod placement_acceptance_tests {
             follows: None,
             relation: None,
             allow_exhausted: false,
+            on: None,
         }
     }
     fn space(shared: &Rc<RefCell<Recording>>, id: &str, folder: &Path) {
@@ -2317,7 +2359,7 @@ mod placement_acceptance_tests {
             (Some(ws), Some(id.clone()), Kind::TaskStarted {
                 terminal: "terminal-1".into(), tab: None, tab_name: "legacy".into(),
                 space: "remote/existing".into(), cwd: temp.path().into(), pid: Some(123),
-                created_ms: 0, session, resumed: false,
+                created_ms: 0, session, resumed: false, remote: None,
             },
         )]).unwrap();
         rec.borrow_mut().live = true;
