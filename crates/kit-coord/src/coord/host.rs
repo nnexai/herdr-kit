@@ -1210,6 +1210,44 @@ fn capped(what: &str, value: &str, cap: usize) -> Result<()> {
     Ok(())
 }
 
+/// The task's own result file, exactly as `prepare` named it in the first
+/// message: the one file inside the host's state a delegate may file. It must
+/// be a regular file owned by this user, with no symlink from the coord
+/// directory down. `None` when `raw` names any other path, which then goes
+/// through the attachment barrier like every attachment.
+fn designated_result(s: &Served<'_>, task: &TaskId, raw: &Path) -> Result<Option<(PathBuf, u64)>> {
+    let designated = s.dir(task).join("result.md");
+    let paths = &s.ctx.paths;
+    let canonical = fs::canonicalize(&paths.dir)?.join(designated.strip_prefix(&paths.dir)?);
+    let normalized = artifacts::lexically_normalize(raw)?;
+    if normalized != designated && normalized != canonical {
+        return Ok(None);
+    }
+    let unsafe_path = || {
+        refuse(
+            "unsafe_attachment_path",
+            format!("refusing result path: {}", raw.display()),
+        )
+    };
+    let meta = match fs::symlink_metadata(&designated) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refuse(
+                "attachment_not_found",
+                format!("result file not found: {}", raw.display()),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || fs::canonicalize(&designated)? != canonical
+    {
+        return Err(unsafe_path());
+    }
+    Ok(Some((designated, meta.len())))
+}
+
 /// Durably stage a remote delegate's report or note as the next outbox
 /// entry, then hint the origin through the terminal's `coord.outbox` label.
 pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
@@ -1291,16 +1329,23 @@ pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
                 ));
             }
             if let Some(result) = result {
-                // The same protected-path barrier as attachments.
-                let valid = artifacts::validate_local_regular_file(result, &ctx.paths)?;
-                if valid.bytes > MAX_TEXT {
+                // The task's own designated file, or else the same
+                // protected-path barrier as attachments.
+                let (path, bytes) = match designated_result(&s, task, result)? {
+                    Some(found) => found,
+                    None => {
+                        let valid = artifacts::validate_local_regular_file(result, &ctx.paths)?;
+                        (valid.normalized, valid.bytes)
+                    }
+                };
+                if bytes > MAX_TEXT {
                     return Err(refuse("result_too_large", "result exceeds 1 MiB"));
                 }
-                if valid.bytes > budget {
+                if bytes > budget {
                     return Err(full("result"));
                 }
                 match artifacts::copy_capped(
-                    &valid.normalized,
+                    &path,
                     &tmp.path().join("result"),
                     MAX_TEXT.min(budget),
                 )? {

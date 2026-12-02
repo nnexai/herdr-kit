@@ -1650,6 +1650,52 @@ fn results_are_barred_like_attachments_budgeted_and_staged_copies_read() {
     assert_eq!(code(&err), "outbox_full", "{err:#}");
 }
 
+/// The result file the first message designates is the one file inside the
+/// host's state a delegate may file; everything else there stays barred.
+#[test]
+fn the_designated_result_file_is_filed_and_ingested() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    // The path exactly as the footer of the delegate's first message gives it.
+    let brief = std::fs::read_to_string(env.host_dir(&task).join("brief.md")).unwrap();
+    let footer = brief.rsplit("--result ").next().unwrap();
+    let designated = PathBuf::from(footer.split_whitespace().next().unwrap());
+    assert_eq!(designated, env.host_dir(&task).join("result.md"));
+    std::fs::write(&designated, "the full answer").unwrap();
+    env.report(Filing::Report {
+        outcome: cli::ReportKind::Question,
+        summary: "red or blue?",
+        result: Some(&designated),
+        attach: &[],
+        attach_ref: &[],
+    });
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ctx.paths.result(&task)).unwrap(),
+        "the full answer"
+    );
+    // Another task's designated file, a link to this one, and a key are barred.
+    let other = env.host_dir(&TaskId::new(&task.ws(), 9)).join("result.md");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, "not yours").unwrap();
+    let link = env.repo.join("result-link.md");
+    std::os::unix::fs::symlink(&designated, &link).unwrap();
+    let key = env.host().paths.dir.join("origin-keys").join(format!("{ORIGIN}.key"));
+    for barred in [other, link, key] {
+        let err = env
+            .file(Filing::Report {
+                outcome: cli::ReportKind::Done,
+                summary: "done",
+                result: Some(&barred),
+                attach: &[],
+                attach_ref: &[],
+            })
+            .unwrap_err();
+        assert_eq!(code(&err), "unsafe_attachment_path", "{}: {err:#}", barred.display());
+    }
+}
+
 /// Reachability before every mutation: an unreachable or retargeted host
 /// receives no send, seal, close, release kill or forget, and enrolment
 /// pushes no key.

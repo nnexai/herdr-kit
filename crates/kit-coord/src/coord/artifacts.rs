@@ -125,7 +125,7 @@ pub fn sanitize_filename(name: &str) -> String {
     clean
 }
 
-fn lexically_normalize(path: &Path) -> Result<PathBuf> {
+pub(super) fn lexically_normalize(path: &Path) -> Result<PathBuf> {
     let raw = path.to_string_lossy();
     ensure!(!raw.is_empty(), "attachment path is empty");
     ensure!(!raw.contains('\0'), "attachment path contains NUL");
@@ -266,6 +266,14 @@ pub(super) fn validate_local_regular_file(
         }
     })?;
     if meta.file_type().is_symlink() {
+        // A link into protected state is refused as what it points at.
+        if fs::canonicalize(&normalized).is_ok_and(|target| is_sensitive_path(&target, coord_paths))
+        {
+            return Err(error::refused(
+                "unsafe_attachment_path",
+                format!("refusing link to a sensitive path: {}", raw.display()),
+            ));
+        }
         return Err(error::refused(
             "symlink_attachment",
             format!("refusing symlink attachment: {}", raw.display()),
