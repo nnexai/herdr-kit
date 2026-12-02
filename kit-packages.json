@@ -23,6 +23,10 @@
       "binary": {"name": "kit-deck", "cargo_package": "kit-deck"},
       "mods": []
     },
+    "herdr-share": {
+      "binary": {"name": "herdr-share", "cargo_package": "herdr-share"},
+      "mods": ["herdr-share"]
+    },
     "herdr-kit": {
       "mods": ["herdr-kit-bar"],
       "layout": "layouts/herdr-kit.json"
