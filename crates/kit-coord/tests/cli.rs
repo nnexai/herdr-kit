@@ -280,6 +280,34 @@ fn concurrent_appends_have_unique_contiguous_sequences() {
 }
 
 #[test]
+fn federated_and_ambiguous_spaces_are_not_launched() {
+    let h = Harness::new();
+    let ws = h.open();
+    let brief = h.root().join("brief");
+    fs::write(&brief, "Work").unwrap();
+    h.install_roles();
+    for (id, spaces, expected) in [
+        ("remote/sp", json!([]), "remote_placement_unsupported"),
+        ("sp", json!([{"id":"sp","name":"Remote","folder":"/remote","machine":"remote","tabs":[]}]), "remote_placement_unsupported"),
+        ("sp", json!([]), "space_unavailable"),
+        ("sp", json!([
+            {"id":"sp","name":"Local","folder":h.root(),"machine":null,"tabs":[]},
+            {"id":"sp","name":"Remote","folder":"/remote","machine":"remote","tabs":[]}
+        ]), "space_ambiguous"),
+    ] {
+        h.queue("herdr-app", "ls", &json!({"spaces":spaces}));
+        let before = h.journal();
+        let out = h.run(&["task", "start", "--ws", &ws, "--rung", "3",
+            "--reason", "work", "--brief", brief.to_str().unwrap(), "--role", "coord-light",
+            "--space", id, "--reject", "1=no", "--reject", "2=no"]);
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"], expected);
+        assert_eq!(h.journal(), before);
+        assert!(!h.calls("hc").lines().any(|line| line.contains("\trun\t")));
+    }
+}
+
+#[test]
 fn delegate_start_report_and_send_readiness() {
     let h = Harness::new();
     let ws = h.open();
@@ -335,6 +363,13 @@ fn delegate_start_report_and_send_readiness() {
     );
     let started: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(started["task"], task);
+    let before = h.journal();
+    h.queue("herdr-app", "ls", &json!({"spaces":[{"id":"existing","name":"Remote","folder":h.root(),"machine":"remote","tabs":[]}]}));
+    let refused = h.run(&["task", "send", &task, "--text", "hello"]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert_eq!(serde_json::from_slice::<Value>(&refused.stderr).unwrap()["error"]["code"], "remote_placement_unsupported");
+    assert_eq!(h.journal(), before);
+    h.queue("herdr-app", "ls", &space);
     assert_eq!(h.ok(&["explain", &task, "--json"])["kind"], "task");
     let entries = h.journal();
     let kinds: Vec<_> = entries[1..]

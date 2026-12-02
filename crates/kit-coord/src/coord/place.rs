@@ -348,10 +348,11 @@ fn repo_trusted(state: &State, snapshot: &AppSnapshot, repo: &Path) -> bool {
     snapshot
         .spaces
         .iter()
-        .any(|s| !owned_space(&s.id) && checkout_of(Path::new(&s.folder)))
+        .any(|s| local_space(snapshot, &s.id).is_ok() && !owned_space(&s.id) && checkout_of(Path::new(&s.folder)))
         || state.resources.iter().any(|r| {
             r.r.r#type == ResType::Space
                 && !r.owned
+                && local_space(snapshot, &r.r.name).is_ok()
                 && r.r.folder.as_deref().is_some_and(&checkout_of)
         })
 }
@@ -375,6 +376,22 @@ struct Placement {
     cwd: PathBuf,
     /// Name for a created space, or the current name of an adopted one.
     space_label: Option<String>,
+}
+/// Existing spaces must be demonstrably local before using local paths or
+/// controlling a terminal. Federated IDs are machine-qualified by Herdr.
+fn local_space(snapshot: &AppSnapshot, id: &str) -> Result<()> {
+    if id.contains('/') {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
+    let mut spaces = snapshot.spaces.iter().filter(|s| s.id == id);
+    let space = spaces.next().ok_or_else(|| refuse("space_unavailable", "space is unavailable; reconnect the machine or choose a local space"))?;
+    if spaces.next().is_some() {
+        return Err(refuse("space_ambiguous", "space identity is ambiguous; choose a uniquely identified local space"));
+    }
+    if space.machine.is_some() {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
+    Ok(())
 }
 
 fn placement(
@@ -415,6 +432,7 @@ fn placement(
             space_label: None,
         },
         Target::Space(id) => {
+            local_space(snapshot, id)?;
             let s = snapshot
                 .space(id)
                 .ok_or_else(|| missing("space not found"))?;
@@ -609,6 +627,17 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
     let last_number = w.tasks.iter().map(TaskId::n).max().unwrap_or(0);
     let id = TaskId::new(&ws, last_number.checked_add(1).context("task id overflow")?);
     let title = a.title.clone().unwrap_or_else(|| brief::title_of(&input));
+    let Placement {
+        space,
+        cwd,
+        space_label,
+    } = placement(ctx, target, state, w, previous.as_ref(), &snapshot)?;
+    if !target.creates_space() {
+        local_space(&snapshot, &space)?;
+    }
+    if previous.as_ref().and_then(|p| p.terminal.as_deref()).is_some_and(|id| id.contains('/')) {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
+    }
     // A predecessor whose agent is still running takes the brief as its next
     // turn; otherwise the role command starts or resumes a session in a new tab.
     let live_previous = match &previous {
@@ -630,11 +659,6 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
             )
         })?;
     }
-    let Placement {
-        space,
-        cwd,
-        space_label,
-    } = placement(ctx, target, state, w, previous.as_ref(), &snapshot)?;
     let new_space = target.creates_space();
     let creating_worktree = matches!(target, Target::Worktree { .. });
     let trusted = w
@@ -927,6 +951,11 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
         .ok_or_else(|| refuse("unknown_task", "unknown task"))?;
     if t.state == TaskState::Closed {
         return Err(refuse("task_closed", "task is closed"));
+    }
+    let space = t.space.as_deref().ok_or_else(|| refuse("no_space", "task has no space"))?;
+    local_space(&ctx.app.ls()?, space)?;
+    if t.terminal.as_deref().is_some_and(|id| id.contains('/')) {
+        return Err(refuse("remote_placement_unsupported", "Kit cannot manage a remote delegate lifecycle; run the coordinator on the destination machine instead"));
     }
     let message = brief::follow_up(text, &ctx.cli(), &ctx.paths.result(task));
     let path = ctx.paths.brief(&format!(

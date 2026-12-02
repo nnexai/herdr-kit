@@ -115,6 +115,7 @@ pub struct AppSpace {
     pub id: String,
     pub name: String,
     pub folder: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub machine: Option<String>,
     pub tabs: Vec<AppTab>,
 }
