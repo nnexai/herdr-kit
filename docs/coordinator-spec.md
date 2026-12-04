@@ -463,8 +463,12 @@ Reminder turns use the normal coordinator terminal lock/readiness checks.
 They do not create a new inbox item or send a push alert to the person.
 
 `ask --task TASK` (or `decide --tier ask --task TASK`) links the explicit
-person-facing question; while it is open, the episode needs no coordinator
-reminder. The task item and its linked question count only once in Needs you.
+person-facing question to the episode as it reads then; while it is open,
+the episode needs no coordinator reminder. The task item and its linked
+question count only once in Needs you, and the item offers that question's
+options and answer. Once the delegate revised what it asks, an older open
+question is shown on its own with its options, the item offers no answer,
+and reminders resume until the person is asked about the new revision.
 Person attention is a persistent, non-repeating bar indication, not a ping.
 
 

@@ -33,11 +33,11 @@ pub struct Counts {
 pub fn attention(state: &State, coordinator_word: Option<&str>) -> Vec<Attention> {
     let mut items = Vec::new();
     for (qid, q) in state.questions.iter().filter(|(_, q)| q.answered.is_none()) {
+        // One about an older revision of the episode stays its own row.
         if q.task
             .as_ref()
             .and_then(|id| state.tasks.get(id))
-            .and_then(|t| t.blocked.as_ref())
-            .is_some_and(|item| q.asked_seq >= item.seq)
+            .is_some_and(|t| t.blocked.as_ref().is_some_and(|item| q.stands_for(&t.id, item)))
         {
             continue;
         }
@@ -55,9 +55,10 @@ pub fn attention(state: &State, coordinator_word: Option<&str>) -> Vec<Attention
     }
     for t in state.tasks.values() {
         if let Some(item) = &t.blocked {
-            let question = state.questions.iter().find(|(_, q)| {
-                q.answered.is_none() && q.task.as_ref() == Some(&t.id) && q.asked_seq >= item.seq
-            });
+            let question = state
+                .questions
+                .iter()
+                .find(|(_, q)| q.stands_for(&t.id, item));
             items.push(Attention {
                 id: format!("blocked-{}", item.seq),
                 kind: if item.outcome == Outcome::Question {

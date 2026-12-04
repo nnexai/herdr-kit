@@ -545,3 +545,63 @@ fn person_question_stops_reminders_and_answer_resolves_episode() {
     let replayed = fold::fold(&j.read_after(0).unwrap());
     assert_eq!(views::attention(&replayed, None)[0].text, "A new prompt");
 }
+
+/// The Board row, its action and reminders use the question revision they
+/// represent: a person question about an older delegate question is its own
+/// row and never silences reminders about the newer one.
+#[test]
+fn a_question_about_an_older_revision_is_its_own_row_and_never_silences_reminders() {
+    let (_dir, j, id, facts) = fixture();
+    let cfg = Config::default();
+    let reported = |summary: &str| Kind::TaskReported {
+        outcome: Outcome::Question,
+        summary: summary.into(),
+        result: None,
+        attachments: vec![],
+        remote: None,
+    };
+    let asked = |qid: &str, text: &str, options: [&str; 2]| Kind::QuestionAsked {
+        qid: qid.into(),
+        text: text.into(),
+        options: Some(options.map(String::from).to_vec()),
+    };
+    let due = START + cfg.blocked_reminder_secs * 1000;
+    task_event(&j, &id, START, reported("A?"));
+    task_event(&j, &id, START, asked("q1", "About A?", ["x", "y"]));
+    task_event(&j, &id, START + 1, reported("B?"));
+    ack(&j, START + 2);
+    let s = j.read_state().unwrap();
+    let items = views::attention(&s, None);
+    assert_eq!(items.len(), 2, "{items:?}");
+    let row = items.iter().find(|i| i.kind == "task_question").unwrap();
+    assert_eq!(row.text, "B?");
+    assert!(row.qid.is_none() && row.options.is_none(), "{row:?}");
+    let q1 = items.iter().find(|i| i.kind == "question").unwrap();
+    assert_eq!((q1.text.as_str(), q1.qid.as_deref()), ("About A?", Some("q1")));
+    assert_eq!(q1.options, Some(vec!["x".to_owned(), "y".to_owned()]));
+    assert!(reminder(&j, &facts, &cfg, due - 1).is_none());
+    assert!(reminder(&j, &facts, &cfg, due).is_some(), "q1 is not about B");
+    global(
+        &j,
+        START + 3,
+        Kind::QuestionAnswered {
+            qid: "q1".into(),
+            text: "x".into(),
+        },
+    );
+    let s = j.read_state().unwrap();
+    assert_eq!(s.tasks[&id].blocked.as_ref().unwrap().text, "B?");
+    let items = views::attention(&s, None);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!((items[0].kind.as_str(), items[0].text.as_str()), ("task_question", "B?"));
+    task_event(&j, &id, START + 4, asked("q2", "About B?", ["red", "blue"]));
+    ack(&j, START + 5);
+    let s = j.read_state().unwrap();
+    let items = views::attention(&s, None);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!((items[0].kind.as_str(), items[0].text.as_str()), ("task_question", "B?"));
+    assert_eq!(items[0].qid.as_deref(), Some("q2"));
+    assert_eq!(items[0].options, Some(vec!["red".to_owned(), "blue".to_owned()]));
+    assert!(reminder(&j, &facts, &cfg, due).is_none());
+    assert!(s.anomalies.is_empty(), "{:?}", s.anomalies);
+}

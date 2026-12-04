@@ -315,6 +315,17 @@ pub struct Question {
     pub about_revision: Option<u64>,
     pub answered: Option<Answer>,
 }
+impl Question {
+    /// Whether this is an open question of the person about `task`'s blocked
+    /// episode as it reads now, not about an earlier revision of it: only such
+    /// a question is that episode's Board row and action, and silences its
+    /// reminders.
+    pub fn stands_for(&self, task: &TaskId, item: &BlockedEpisode) -> bool {
+        self.answered.is_none()
+            && self.task.as_ref() == Some(task)
+            && self.about_revision == Some(item.revision)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Answer {
     pub text: String,

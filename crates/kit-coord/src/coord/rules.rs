@@ -534,7 +534,8 @@ impl<'a> Eval<'a> {
     }
     /// The blocked delegate whose reminder is due and was reminded longest ago.
     /// The interval doubles with every reminder up to the cap, and no reminder
-    /// is due while the person has an open question about the episode.
+    /// is due while the person has an open question about the episode as it
+    /// reads now.
     fn due_reminder(&self) -> Option<(&'a Task, &'a BlockedEpisode)> {
         let (state, cfg) = (self.state, self.cfg);
         state
@@ -542,11 +543,7 @@ impl<'a> Eval<'a> {
             .values()
             .filter_map(|t| {
                 let item = t.blocked.as_ref()?;
-                let waiting_on_person = state.questions.values().any(|q| {
-                    q.answered.is_none()
-                        && q.task.as_ref() == Some(&t.id)
-                        && q.asked_seq >= item.seq
-                });
+                let waiting_on_person = state.questions.values().any(|q| q.stands_for(&t.id, item));
                 let interval = cfg
                     .blocked_reminder_secs
                     .max(1)
