@@ -299,23 +299,13 @@ pub(super) fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-/// The attachment barrier: a regular file outside protected state, opened
-/// once through [`open_regular`] and returned open.
-///
-/// The final component is never followed. The pre-open checks (lexical
-/// protected path, `symlink_metadata`) keep symlinks, devices and FIFOs from
-/// normally being opened at all; the opened descriptor must be the object
-/// they saw, and after the open it must still be reachable, as that same
-/// `(dev, ino)` and not as a symlink, at a canonical path outside protected
-/// state. Anything that changed in between is refused as
-/// `unsafe_attachment_path`, so what gets copied is what was checked.
-///
-/// Limit: a hard link to a protected file placed at an ordinary path is not
-/// detected; that is inside the same-user operator trust boundary.
-pub(super) fn validate_local_regular_file(
-    raw: &Path,
-    coord_paths: &CoordPaths,
-) -> Result<ValidatedLocal> {
+/// The path-only half of the attachment barrier, made before any open: the
+/// lexical protected-path check and a `symlink_metadata` pre-filter that
+/// refuses missing files, symlinks (a link into protected state as
+/// `unsafe_attachment_path`) and anything but a regular file, so devices and
+/// FIFOs are normally never opened. Returns the normalized path and what
+/// the pre-filter saw.
+fn prefilter_local(raw: &Path, coord_paths: &CoordPaths) -> Result<(PathBuf, fs::Metadata)> {
     let normalized = lexically_normalize(raw)?;
     if is_sensitive_path(&normalized, coord_paths) {
         return Err(error::refused(
@@ -353,19 +343,16 @@ pub(super) fn validate_local_regular_file(
             format!("attachment must be a regular file: {}", raw.display()),
         ));
     }
-    let changed = || {
-        error::refused(
-            "unsafe_attachment_path",
-            format!(
-                "refusing attachment that changed while it was checked: {}",
-                raw.display()
-            ),
-        )
-    };
-    let (file, opened) = open_regular(&normalized, "attachment")?;
-    if !same_object(&opened, &meta) {
-        return Err(changed());
-    }
+    Ok((normalized, meta))
+}
+
+/// The canonical path (canonical parent plus name) of `normalized` and its
+/// label, refused when that path is protected.
+fn canonical_unprotected(
+    raw: &Path,
+    normalized: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<(PathBuf, String)> {
     let parent = normalized
         .parent()
         .context("attachment path has no parent")?;
@@ -379,11 +366,58 @@ pub(super) fn validate_local_regular_file(
             format!("refusing sensitive attachment path: {}", raw.display()),
         ));
     }
+    Ok((canonical_file, file_name.to_string_lossy().into_owned()))
+}
+
+/// A `--attach-ref` reference, checked by path only: the pre-open filter and
+/// a canonical path outside protected state. A reference is never copied,
+/// so the file is not opened and one the caller cannot read is still
+/// recorded. Returns the canonical path, label and size.
+fn validate_local_reference(
+    raw: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<(PathBuf, String, u64)> {
+    let (normalized, meta) = prefilter_local(raw, coord_paths)?;
+    let (canonical_file, label) = canonical_unprotected(raw, &normalized, coord_paths)?;
+    Ok((canonical_file, label, meta.len()))
+}
+
+/// The attachment barrier for a file that is copied (`--attach`, a
+/// non-designated `--result`): a regular file outside protected state,
+/// opened once through [`open_regular`] and returned open.
+///
+/// The final component is never followed. The pre-open filter keeps
+/// symlinks, devices and FIFOs from normally being opened at all; the opened
+/// descriptor must be the object it saw, and after the open it must still be
+/// reachable, as that same `(dev, ino)` and not as a symlink, at a canonical
+/// path outside protected state. Anything that changed in between is refused
+/// as `unsafe_attachment_path`, so what gets copied is what was checked.
+///
+/// Limit: a hard link to a protected file placed at an ordinary path is not
+/// detected; that is inside the same-user operator trust boundary.
+pub(super) fn validate_local_regular_file(
+    raw: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<ValidatedLocal> {
+    let (normalized, meta) = prefilter_local(raw, coord_paths)?;
+    let changed = || {
+        error::refused(
+            "unsafe_attachment_path",
+            format!(
+                "refusing attachment that changed while it was checked: {}",
+                raw.display()
+            ),
+        )
+    };
+    let (file, opened) = open_regular(&normalized, "attachment")?;
+    if !same_object(&opened, &meta) {
+        return Err(changed());
+    }
+    let (canonical_file, label) = canonical_unprotected(raw, &normalized, coord_paths)?;
     match fs::symlink_metadata(&canonical_file) {
         Ok(now) if now.file_type().is_file() && same_object(&now, &opened) => {}
         _ => return Err(changed()),
     }
-    let label = file_name.to_string_lossy().into_owned();
     Ok(ValidatedLocal {
         file,
         canonical_file,
@@ -537,16 +571,16 @@ pub fn stage_for_report(
             });
             continue;
         }
-        let valid = validate_local_regular_file(raw, paths)?;
-        let kind = classify_kind(&valid.label);
+        let (canonical_file, label, bytes) = validate_local_reference(raw, paths)?;
+        let kind = classify_kind(&label);
         out.attachments.push(AttachmentRef {
             id,
-            label: valid.label,
+            label,
             kind,
             mode: AttachmentMode::Ref,
             stored_path: None,
-            source_path: valid.canonical_file.to_string_lossy().into_owned(),
-            bytes: Some(valid.bytes),
+            source_path: canonical_file.to_string_lossy().into_owned(),
+            bytes: Some(bytes),
             sha256_12: None,
             reason: Some("explicit_ref".into()),
             machine: None,
@@ -1806,6 +1840,28 @@ mod tests {
         assert_eq!(remote.attachments[0].mode, AttachmentMode::Ref);
         assert_eq!(remote.attachments[0].machine.as_deref(), Some("gpu-box"));
         assert_eq!(remote.attachments[0].reason.as_deref(), Some("remote_host"));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_recorded_as_a_reference() {
+        // Root reads a mode 0000 file anyway, so the case cannot arise there.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CoordPaths::new(&temp.path().join("data"));
+        let ws = WsId::parse("ws-abc234").unwrap();
+        let task = TaskId::new(&ws, 1);
+        let locked = temp.path().join("locked.log");
+        fs::write(&locked, "not readable").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let staged = stage_for_report(&paths, &ws, &task, 1, &[], &[locked], None).unwrap();
+        let reference = &staged.attachments[0];
+        assert_eq!(reference.mode, AttachmentMode::Ref);
+        assert_eq!(reference.reason.as_deref(), Some("explicit_ref"));
+        assert_eq!(reference.bytes, Some(12));
+        assert_eq!(reference.label, "locked.log");
     }
 
     #[test]
