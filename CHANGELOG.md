@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Make native surfaces follow the active Herdr theme.
+
 - Pause Antigravity usage collection and hide its limits until supported usage
   access is available.
 

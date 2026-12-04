@@ -32,14 +32,13 @@ export const Button={new:id=>{const e=globalThis.railElement('button');e.id(id);
 TextView={markdown:()=>globalThis.railElement('markdown')},Popover={new:()=>globalThis.railElement('popover')};
 `);
 const hostUrl = 'data:text/javascript,'+encodeURIComponent(`
-export const settings=()=>({dark:globalThis.railDark ?? true});
 export const props=()=>({}),shared=()=>null,setShared=()=>{},run=()=>{},openOverlay=()=>'',closeOverlay=()=>{};
 export const nextCommand=()=>new Promise(()=>{}),exec=()=>{throw new Error('unexpected native exec in renderer test');};
 export const theme=()=>globalThis.railDark === false
-  ? {foreground:'#1b1b1e',muted:'#69696b',accent:'#1f62d0',accent_foreground:'#ffffff',
-     popover:'#ffffff',surface:'#ffffff',canvas:'#fafaf9',raised:'#f6f6f6',hover:'#0000000c',selected:'#00000012',border:'#00000017',input:'#00000026',done:'#2f6fe4',working:'#9a6700',blocked:'#c93c2c'}
-  : {foreground:'#eeeeef',muted:'#98999b',accent:'#96b2d7',accent_foreground:'#17191d',
-     popover:'#25272b',surface:'#17191d',canvas:'#131518',raised:'#2c2e31',hover:'#ffffff0e',selected:'#ffffff17',border:'#ffffff18',input:'#ffffff24',done:'#76a8ff',working:'#e5c07b',blocked:'#f0705f'};
+  ? {foreground:'#1b1b1e',muted:'#69696b',dim:'#777777',accent:'#1f62d0',accent_foreground:'#ffffff',solid:'#1b1b1e',solid_foreground:'#ffffff',
+     background:'#ffffff',chrome:'#f6f6f6',popover:'#ffffff',surface:'#ffffff',canvas:'#fafaf9',raised:'#f6f6f6',hover:'#0000000c',selected:'#00000012',border:'#00000017',input:'#00000026',done:'#2f6fe4',working:'#9a6700',blocked:'#c93c2c',idle:'#69696b',unknown:'#69696b'}
+  : {foreground:'#eeeeef',muted:'#98999b',dim:'#777777',accent:'#96b2d7',accent_foreground:'#17191d',solid:'#eeeeef',solid_foreground:'#17191d',
+     background:'#17191d',chrome:'#17191d',popover:'#25272b',surface:'#17191d',canvas:'#131518',raised:'#2c2e31',hover:'#ffffff0e',selected:'#ffffff17',border:'#ffffff18',input:'#ffffff24',done:'#76a8ff',working:'#e5c07b',blocked:'#f0705f',idle:'#98999b',unknown:'#98999b'};
 `);
 registerHooks({resolve(specifier,context,next) {
   const url = ['gpui-kit','gpui-base'].includes(specifier) ? nativeUrl : specifier === 'herdr' ? hostUrl : null;
@@ -289,32 +288,14 @@ test('roles menu item opens Roles list with fixed hover slot, no bottom buttons,
 });
 
 test('readability refinements: dark/light contrast, transparent ghost actions, narrow adaptation and focus cues',() => {
-  const lum = hex => {
-    const ch = i => {
-      const v = parseInt(hex.slice(i,i+2),16)/255;
-      return v <= 0.03928 ? v/12.92 : ((v+0.055)/1.055)**2.4;
-    };
-    return 0.2126*ch(1) + 0.7152*ch(3) + 0.0722*ch(5);
-  };
-  const contrast = (a,b) => {
-    const la = lum(a), lb = lum(b);
-    return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);
-  };
-
-  // Dark palette: 3-tier ink and WCAG AA contrast on popover & cards
+  // The host supplies the exact semantic tokens, including alpha overlays.
   globalThis.railDark = true;
   const dark = palette();
-  assert.ok(contrast(dark.secondary, dark.popover) >= 7.0, 'secondary text meets high contrast on dark popover');
-  assert.ok(contrast(dark.muted, dark.popover) >= 5.5, 'muted text meets AA on dark popover');
-  assert.ok(contrast(dark.blocked, '#33292d') >= 4.5, 'blocked label meets AA on needs-you tint');
-  assert.notEqual(dark.input, dark.popover, 'dark input surface separates from dialog popover');
-
-  // Light palette: fixes translucent black input bug (#00000026) and preserves AA ink
   globalThis.railDark = false;
   const light = palette();
-  assert.equal(light.input, '#ffffff', 'light input uses clean surface instead of muddy alpha overlay');
-  assert.ok(contrast(light.secondary, light.popover) >= 7.0, 'secondary text meets high contrast on light popover');
-  assert.ok(contrast(light.muted, light.popover) >= 5.5, 'muted text meets AA on light popover');
+  assert.equal(dark.input, '#ffffff24');
+  assert.equal(light.input, '#00000026');
+  assert.notEqual(dark.background, light.background);
   globalThis.railDark = true;
 
   // Ghost actions inside hovered/tinted rows stay transparent (no opaque popover cutout)
@@ -327,7 +308,7 @@ test('readability refinements: dark/light contrast, transparent ghost actions, n
   const stdNodes = all(renderRail(view));
   assert.equal(byId(stdNodes,'terminal-receipt:w').attributes.bg, '#00000000');
   assert.equal(byId(stdNodes,'needs-more-text-0').attributes.bg, '#00000000');
-  assert.ok(stdNodes.some(n => n.attributes?.border_color === dark.accent && n.attributes?.bg === dark.input), 'focused composer highlights border');
+  assert.ok(stdNodes.some(n => n.attributes?.border_color === dark.accent && n.attributes?.bg === dark.background), 'focused composer highlights border');
 
   // Narrow width (< 460px): adapts horizontal margins and compact fixed slot while keeping Stream/Roles headers aligned
   view.width = 380;

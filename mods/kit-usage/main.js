@@ -1,6 +1,6 @@
 import { View, div } from 'gpui-kit';
 import { h_flex, v_flex, Button, HoverCard, Progress, ProgressTrack, ProgressIndicator, ScrollHandle } from 'gpui-base';
-import { agents, theme, settings, props, shared, setShared, exec, openOverlay, closeOverlay, nextCommand } from 'herdr';
+import { agents, theme, props, shared, setShared, exec, openOverlay, closeOverlay, nextCommand } from 'herdr';
 import { BINARY, DATA_DIR, MOD_NAME } from './runtime.js';
 import { decodeSnapshot, views, usedFraction, value, label, credits, pace, staleLimit, span, reset, errorText, providerStatusText, limitDescription, hoverSummary, formatTime, formatDateTime } from './model.js';
 
@@ -13,44 +13,6 @@ const args = () => DATA_DIR ? ['--data-dir', DATA_DIR] : [];
 const working = () => agents().some(a => a.status === 'working');
 const mono = el => el.font_family('JetBrains Mono');
 
-const hex6 = color => {
-  if (typeof color !== 'string' || !color.startsWith('#')) return null;
-  if (color.length === 4) return '#' + [...color.slice(1)].map(c => c + c).join('');
-  return color.length >= 7 ? color.slice(0, 7) : null;
-};
-const tint = (color, alpha) => {
-  const base = hex6(color);
-  return base ? base + alpha : color;
-};
-const mix = (a, b, weight) => {
-  const ha = hex6(a), hb = hex6(b);
-  if (!ha || !hb) return a;
-  const ch = (h, i) => parseInt(h.slice(i, i + 2), 16);
-  const lerp = i => Math.round(ch(ha, i) * (1 - weight) + ch(hb, i) * weight).toString(16).padStart(2, '0');
-  return `#${lerp(1)}${lerp(3)}${lerp(5)}`;
-};
-
-function palette() {
-  const t = theme();
-  const light = settings().dark === false;
-  const fg = t.foreground || (light ? '#1b1b1e' : '#eeeeef');
-  const popover = t.popover || (light ? '#ffffff' : '#25272b');
-  const rawMuted = t.muted || (light ? '#69696b' : '#98999b');
-  const secondary = mix(fg, rawMuted, light ? 0.4 : 0.42);
-  const muted = mix(rawMuted, fg, 0.14);
-  const borderStrong = tint(fg, light ? '26' : '22');
-  const track = tint(fg, light ? '14' : '16');
-  const card = light
-    ? mix(t.raised || '#f6f6f6', popover, 0.2)
-    : mix(t.raised || '#2c2e31', fg, 0.03);
-  const recessed = light
-    ? mix(t.raised || '#f6f6f6', popover, 0.35)
-    : mix(popover, t.surface || t.canvas || '#131518', 0.42);
-  return light
-    ? { ...t, foreground: fg, popover, secondary, muted, card, recessed, borderStrong, track }
-    : { ...t, foreground: fg, popover, secondary, muted, card, recessed, borderStrong, track,
-        working: '#e5be57', blocked: '#f47b78' };
-}
 
 function readShared() {
   try {
@@ -74,7 +36,7 @@ function fluidMeter(id, used, t, height = 5) {
   const pct = Math.round(used * 10000) / 100;
   const visualPct = fillPercent(used);
   const radius = Math.ceil(height / 2);
-  const track = ProgressTrack.new().w_full().h(height).rounded(radius).bg(t.track).overflow_hidden();
+  const track = ProgressTrack.new().w_full().h(height).rounded(radius).bg(t.selected).overflow_hidden();
   if (visualPct > 0) {
     track.child(ProgressIndicator.new().w(`${visualPct}%`).h_full().rounded(radius).bg(meterColor(used, t)));
   }
@@ -82,7 +44,7 @@ function fluidMeter(id, used, t, height = 5) {
 }
 
 function hoverCardContent(vm, t) {
-  const card = v_flex().w(260).p(10).gap(6).rounded(7).border(1).border_color(t.borderStrong).bg(t.popover).shadow_lg();
+  const card = v_flex().w(260).p(10).gap(6).rounded(7).border(1).border_color(t.input).bg(t.popover).shadow_lg();
   const stamp = vm.updated ? (vm.stale ? `Stale · ${vm.updated}` : vm.updated) : (vm.collecting ? 'Checking…' : '');
   const header = h_flex().gap(8).items_center().justify_between()
     .child(div().text_size(12).font_semibold().text_color(t.foreground).child('Subscription limits'));
@@ -95,11 +57,11 @@ function hoverCardContent(vm, t) {
     const peak = v_flex().gap(4)
       .child(h_flex().gap(6).items_baseline().min_w(0)
         .child(div().flex_shrink_0().text_size(12).font_medium().text_color(t.foreground).child(vm.provider))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.secondary).child(vm.window))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(vm.window))
         .child(mono(div().flex_shrink_0().text_size(12).font_semibold().text_color(valColor).child(vm.amount))));
     if (vm.used !== null && !vm.unlimited) {
       const visualPct = fillPercent(vm.used);
-      const track = div().w_full().h(4).rounded(2).bg(t.track).overflow_hidden();
+      const track = div().w_full().h(4).rounded(2).bg(t.selected).overflow_hidden();
       if (visualPct > 0) track.child(div().w(`${visualPct}%`).h_full().rounded(2).bg(meterColor(vm.used, t)));
       peak.child(track);
     }
@@ -279,7 +241,7 @@ export default class Usage extends View {
     const r = reset(l.resets_at_ms, now);
     const c = credits(l, true);
     const lines = [];
-    if (c) lines.push({ text: c, color: t.secondary });
+    if (c) lines.push({ text: c, color: t.muted });
     if (estimate?.runsOutMs) lines.push({ text: `Estimated to run out in ${span(estimate.runsOutMs)}`, color: t.working });
     if (r) {
       const passed = l.resets_at_ms !== null && l.resets_at_ms <= now;
@@ -337,8 +299,8 @@ export default class Usage extends View {
 
     const closeBtn = Button.new('usage-close').track_focus(this.handle).tab_index(0)
       .h(26).px(10).rounded(5).border(1)
-      .border_color(this.handle.is_focused() ? t.accent : t.borderStrong)
-      .bg(t.card).text_size(12).text_color(t.foreground)
+      .border_color(this.handle.is_focused() ? t.accent : t.input)
+      .bg(t.raised).text_size(12).text_color(t.foreground)
       .hover(s => s.bg(t.hover))
       .accessibility_label('Close subscription limits')
       .on_click(() => closeOverlay(props().overlay))
@@ -382,7 +344,7 @@ export default class Usage extends View {
 
         const section = v_flex().id(`usage-provider-${p.provider}`).flex_shrink_0().min_w(0)
           .px(narrow ? 10 : 12).py(narrow ? 7 : 8).gap(6)
-          .rounded(7).border(1).border_color(t.border).bg(t.recessed)
+          .rounded(7).border(1).border_color(t.border).bg(t.canvas)
           .role('region').accessibility_label(regionLabel)
           .child(sectionHeader);
 
@@ -394,7 +356,7 @@ export default class Usage extends View {
         }
         p.accounts.forEach((a, i) => {
           if (p.accounts.length > 1) {
-            const acc = div().text_size(11.5).font_semibold().text_color(t.secondary).child(`Account ${i + 1} · ${formatDateTime(a.fetched_at_ms)}`);
+            const acc = div().text_size(11.5).font_semibold().text_color(t.muted).child(`Account ${i + 1} · ${formatDateTime(a.fetched_at_ms)}`);
             if (i > 0) acc.pt(5).border_t(1).border_color(t.border);
             section.child(acc);
           }
@@ -426,7 +388,7 @@ export default class Usage extends View {
   }
 
   render() {
-    const snapshot = readShared(), offline = !validated || this.failed, t = palette(), now = Date.now();
+    const snapshot = readShared(), offline = !validated || this.failed, t = theme(), now = Date.now();
     return div().id('usage-root').size_full().min_w(0).min_h(0)
       .on_size_change((size, cx) => {
         if (this.width !== size.width) {

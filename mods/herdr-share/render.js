@@ -1,6 +1,6 @@
 import { div, svg, image } from 'gpui-kit';
 import { h_flex, v_flex, Button, HoverCard, Input, Textarea, TextView } from 'gpui-base';
-import { theme, settings, agents, spaces } from 'herdr';
+import { theme, agents, spaces } from 'herdr';
 import { MOD_NAME } from './runtime.js';
 import {
   formatBytes,
@@ -43,56 +43,10 @@ const tint = (color, alpha) => {
   const base = hex6(color);
   return base ? base + alpha : color;
 };
-const mix = (a, b, weight) => {
-  const ha = hex6(a), hb = hex6(b);
-  if (!ha || !hb) return a;
-  const ch = (h, i) => parseInt(h.slice(i, i + 2), 16);
-  const lerp = i => Math.round(ch(ha, i) * (1 - weight) + ch(hb, i) * weight).toString(16).padStart(2, '0');
-  return `#${lerp(1)}${lerp(3)}${lerp(5)}`;
-};
 const mono = el => el.font_family('JetBrains Mono');
 
 export function palette() {
-  const t = theme();
-  const light = settings().dark === false;
-  const fg = t.foreground || (light ? '#1b1b1e' : '#e6e7ea');
-  const bg = t.background || (light ? '#ffffff' : '#141519');
-  const chrome = t.chrome || t.surface || (light ? '#f6f7f9' : '#181a1f');
-  const popover = t.popover || (light ? '#ffffff' : '#1f2229');
-  const rawMuted = t.muted || (light ? '#6b6f76' : '#858a96');
-  const secondary = mix(fg, rawMuted, light ? 0.36 : 0.42);
-  const muted = mix(rawMuted, fg, 0.08);
-  const dim = tint(muted, '70');
-  const hairline = t.border || (light ? '#e4e6eb' : '#242730');
-  const borderStrong = tint(fg, light ? '1e' : '1a');
-  const hover = t.hover || tint(fg, light ? '0a' : '0c');
-  const selected = tint(fg, light ? '0f' : '12');
-  const recessed = light ? '#f3f4f7' : mix(chrome, bg, 0.55);
-  const input = light ? '#ffffff' : mix(bg, chrome, 0.45);
-  return {
-    ...t,
-    foreground: fg,
-    background: bg,
-    chrome,
-    surface: chrome,
-    popover,
-    secondary,
-    muted,
-    dim,
-    hairline,
-    border: hairline,
-    borderStrong,
-    hover,
-    selected,
-    recessed,
-    input,
-    accent: t.accent || '#7aa2f7',
-    accent_foreground: t.accent_foreground || '#111318',
-    working: light ? '#b57614' : '#deb853',
-    blocked: light ? '#c13535' : '#e47272',
-    done: light ? '#1f8a4c' : '#6cc791',
-    transparent: TRANSPARENT,
-  };
+  return { ...theme(), transparent: TRANSPARENT };
 }
 
 // Helper to safely run async store actions inside a fresh AsyncContext (GPUI `cx` cannot cross `await` directly).
@@ -108,14 +62,14 @@ function actionBtn(id, label, onClick, t, opts = {}) {
   const primary = !!opts.primary;
   const subtle = !!opts.subtle;
   const ghost = !primary && !subtle;
-  const bg = primary ? t.accent : subtle ? t.recessed : t.transparent;
-  const fg = primary ? t.accent_foreground : opts.color || (subtle ? t.foreground : t.secondary);
+  const bg = primary ? t.solid : subtle ? t.canvas : t.transparent;
+  const fg = primary ? t.solid_foreground : opts.color || (subtle ? t.foreground : t.muted);
   return Button.new(id)
     .h(opts.height || 26)
     .px(opts.px ?? (ghost ? 7 : 10))
     .rounded(opts.radius ?? 5)
     .border(subtle ? 1 : 0)
-    .border_color(opts.borderColor || t.borderStrong)
+    .border_color(opts.borderColor || t.input)
     .bg(bg)
     .text_color(fg)
     .text_size(opts.size || T_UI)
@@ -123,8 +77,8 @@ function actionBtn(id, label, onClick, t, opts = {}) {
     .disabled(!!opts.disabled)
     .flex_shrink_0()
     .hover(s => s
-      .bg(primary ? t.accent : t.hover)
-      .text_color(primary ? t.accent_foreground : opts.hoverColor || t.foreground))
+      .bg(primary ? t.solid : t.hover)
+      .text_color(primary ? t.solid_foreground : opts.hoverColor || t.foreground))
     .accessibility_label(opts.label || label)
     .on_click((_e, cx) => {
       cx.stop_propagation();
@@ -142,7 +96,7 @@ function quietTag(text, t, color = null) {
   return mono(div()
     .flex_shrink_0()
     .px(5).py(1).rounded(3)
-    .bg(color ? tint(color, '14') : t.recessed)
+    .bg(color ? tint(color, '14') : t.canvas)
     .text_size(T_META).font_medium()
     .text_color(color || t.muted)
     .child(text));
@@ -172,7 +126,7 @@ export function renderStatusBar(view) {
         .child(unread > 0 ? `Share · ${unread}` : peers > 0 ? `Share · ${peers}` : 'Share')));
 
   const card = v_flex().w(276).p(11).gap(8).rounded(7).border(1)
-    .border_color(t.borderStrong).bg(t.popover).shadow_lg();
+    .border_color(t.input).bg(t.popover).shadow_lg();
 
   card.child(h_flex().items_center().justify_between()
     .child(div().text_size(T_UI).font_semibold().text_color(t.foreground).child('Herdr Share'))
@@ -182,12 +136,12 @@ export function renderStatusBar(view) {
         .child(s.online ? (s.wsConnected ? 'live' : 'polling') : 'offline')))));
 
   if (peersList.length) {
-    card.child(div().text_size(T_META).text_color(t.secondary)
+    card.child(div().text_size(T_META).text_color(t.muted)
       .child(`Online: ${peersList.slice(0, 6).map(p => p.handle).join(', ')}`));
   }
 
   if (s.bundles.length) {
-    const list = v_flex().gap(4).pt(6).border_t(1).border_color(t.hairline);
+    const list = v_flex().gap(4).pt(6).border_t(1).border_color(t.border);
     for (const b of s.bundles.slice(0, 3)) {
       list.child(h_flex().gap(6).items_center().min_w(0)
         .child(mono(div().flex_shrink_0().text_size(T_META).text_color(t.muted).child(`v${b.latest_rev}`)))
@@ -197,14 +151,14 @@ export function renderStatusBar(view) {
     card.child(list);
   }
 
-  card.child(div().pt(6).border_t(1).border_color(t.hairline).text_size(T_META).text_color(t.muted)
+  card.child(div().pt(6).border_t(1).border_color(t.border).text_size(T_META).text_color(t.muted)
     .child('Click: Review Hub · Right-click: Share plan'));
 
   const hover = HoverCard.new('herdr-share-hover').anchor('bottom_right').open_delay(320).close_delay(120)
     .trigger(trigger).content(card);
 
   return h_flex().size_full().px(4).items_center().justify_center()
-    .bg(t.chrome).border_t(1).border_color(t.hairline)
+    .bg(t.chrome).border_t(1).border_color(t.border)
     .child(hover);
 }
 
@@ -218,13 +172,13 @@ export function renderHub(view) {
   const notice = s.currentNotice();
   const peersList = uniquePeers(s.peers);
 
-  const root = v_flex().size_full().bg(t.background).text_color(t.foreground).overflow_hidden();
+  const root = v_flex().size_full().bg(t.popover).text_color(t.foreground).overflow_hidden();
 
   // ---- Slim 38px Top Bar (inline notice/error — ZERO vertical layout shift!) ----
-  const top = h_flex().h(38).px(12).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.hairline).flex_shrink_0();
+  const top = h_flex().h(38).px(12).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border).flex_shrink_0();
   top.child(svg(`mods/${MOD_NAME}/share.svg`).size(13.5).text_color(t.muted));
   top.child(div().text_size(T_UI).font_semibold().text_color(t.foreground).child('Share'));
-  top.child(div().w(1).h(12).bg(t.hairline));
+  top.child(div().w(1).h(12).bg(t.border));
   top.child(h_flex().gap(5).items_center().flex_shrink_0()
     .child(statusDot(s.online ? (s.wsConnected ? t.done : t.working) : t.blocked, 6))
     .child(mono(div().text_size(T_META).text_color(t.muted)
@@ -240,10 +194,10 @@ export function renderHub(view) {
   }
   top.child(statusSlot);
 
-  top.child(h_flex().w(188).h(24).px(8).items_center().rounded(5).border(1).border_color(t.hairline).bg(t.input)
+  top.child(h_flex().w(188).h(24).px(8).items_center().rounded(5).border(1).border_color(t.border).bg(t.background)
     .child(Input.new(view.openIdInput).w_full()));
   top.child(actionBtn('hs-open-id', 'Open', cx => view.openByInput(cx), t, { height: 24, px: 7, size: T_UI }));
-  top.child(div().w(1).h(12).bg(t.hairline));
+  top.child(div().w(1).h(12).bg(t.border));
   top.child(actionBtn('hs-share-btn', 'Share plan', cx => view.enterComposer(cx), t, { primary: true, height: 24, px: 10, size: T_UI }));
   top.child(actionBtn('hs-refresh', '↻', cx => s.refreshAll(cx), t, { async: true, height: 24, px: 6, label: 'Refresh' }));
   top.child(actionBtn('hs-settings', view.mode === 'settings' ? 'Done' : '⚙', cx => view.toggleSettings(cx), t, { height: 24, px: 6, label: 'Settings' }));
@@ -277,9 +231,9 @@ export function renderHub(view) {
 
 function renderSidebar(view, t) {
   const s = view.store;
-  const side = v_flex().w(248).flex_shrink_0().h_full().bg(t.chrome).border_r(1).border_color(t.hairline).overflow_hidden();
+  const side = v_flex().w(248).flex_shrink_0().h_full().bg(t.chrome).border_r(1).border_color(t.border).overflow_hidden();
 
-  const tabRow = h_flex().px(10).h(34).gap(12).items_center().border_b(1).border_color(t.hairline).flex_shrink_0();
+  const tabRow = h_flex().px(10).h(34).gap(12).items_center().border_b(1).border_color(t.border).flex_shrink_0();
   const segTab = (id, label, active, onClick) => Button.new(id).h(34).px(2)
     .border_b(2).border_color(active ? t.accent : t.transparent)
     .text_size(T_UI).font_medium()
@@ -322,16 +276,16 @@ function renderSidebar(view, t) {
           .child(mono(div().w(30).flex_shrink_0().text_size(T_META).font_medium()
             .text_color(active ? t.accent : t.muted).child(kindBadge(art.meta.kind))))
           .child(div().flex_1().min_w(0).truncate().text_size(T_UI).font_medium()
-            .text_color(active ? t.foreground : t.secondary).child(art.meta.label))
+            .text_color(active ? t.foreground : t.muted).child(art.meta.label))
           .when(Boolean(badgeText), el => el.child(mono(div().flex_shrink_0().px(4).rounded(3)
-            .bg(hasOpen ? tint(t.working, '1a') : t.recessed)
+            .bg(hasOpen ? tint(t.working, '1a') : t.canvas)
             .text_size(T_META)
             .text_color(hasOpen ? t.working : t.muted)
             .child(badgeText))))));
 
       // Nested comment outline directly under each commented file ("what was commented where")
       if (sum.anchors.length) {
-        const sub = v_flex().ml(14).pl(8).mb(4).gap(1).border_l(1).border_color(t.hairline);
+        const sub = v_flex().ml(14).pl(8).mb(4).gap(1).border_l(1).border_color(t.border);
         for (const anc of sum.anchors) {
           const isFocused = view.focusedAnchor
             && view.focusedAnchor.artifact_id === art.meta.id
@@ -365,14 +319,14 @@ function renderSidebar(view, t) {
     }
 
     if (currentSnap?.diff_from_prev) {
-      list.child(div().h(1).my(6).mx(4).bg(t.hairline));
+      list.child(div().h(1).my(6).mx(4).bg(t.border));
       list.child(Button.new('side-rev-diff').w_full().px(8).py(6).rounded(5)
         .bg(s.showRevDiff ? t.selected : t.transparent)
         .hover(st => st.bg(s.showRevDiff ? t.selected : t.hover))
         .on_click((_e, cx) => { s.showRevDiff = !s.showRevDiff; cx.notify(); })
         .child(h_flex().w_full().gap(7).items_center()
           .child(mono(div().w(30).flex_shrink_0().text_size(T_META).font_medium().text_color(t.working).child('Δ')))
-          .child(div().flex_1().text_size(T_UI).text_color(s.showRevDiff ? t.foreground : t.secondary)
+          .child(div().flex_1().text_size(T_UI).text_color(s.showRevDiff ? t.foreground : t.muted)
             .child(`Changes v${currentSnap.diff_from_prev.from_rev}→v${s.detail.rev}`))));
     }
   } else {
@@ -394,7 +348,7 @@ function renderSidebar(view, t) {
           .child(h_flex().gap(6).items_center().min_w(0)
             .child(statusDot(unread ? t.accent : (t[st.role] || t.muted), 6))
             .child(div().flex_1().min_w(0).truncate().text_size(T_UI).font_medium()
-              .text_color(active ? t.foreground : t.secondary).child(b.title)))
+              .text_color(active ? t.foreground : t.muted).child(b.title)))
           .child(h_flex().pl(12).gap(6).items_center()
             .child(mono(div().text_size(T_META).text_color(t.muted).child(`${b.author} · v${b.latest_rev}`)))
             .child(div().flex_1())
@@ -405,7 +359,7 @@ function renderSidebar(view, t) {
   side.child(list);
 
   const peersList = uniquePeers(s.peers);
-  const peerBox = v_flex().px(12).py(9).gap(4).border_t(1).border_color(t.hairline).flex_shrink_0();
+  const peerBox = v_flex().px(12).py(9).gap(4).border_t(1).border_color(t.border).flex_shrink_0();
   peerBox.child(div().text_size(T_META).font_medium().text_color(t.muted).child(`Online (${peersList.length})`));
   if (!peersList.length) {
     peerBox.child(div().text_size(T_META).text_color(t.muted).child('No peers connected'));
@@ -414,7 +368,7 @@ function renderSidebar(view, t) {
       const row = h_flex().gap(6).items_center().justify_between().min_w(0)
         .child(h_flex().gap(6).items_center().min_w(0)
           .child(statusDot(t.done, 5))
-          .child(div().min_w(0).truncate().text_size(T_UI).text_color(t.secondary).child(p.handle)));
+          .child(div().min_w(0).truncate().text_size(T_UI).text_color(t.muted).child(p.handle)));
       if (s.activeBundleId && p.handle !== s.config.handle) {
         row.child(actionBtn(`ping-${p.peer_id}`, 'Ping', cx => s.pingPeer(cx, p.handle), t, { async: true, height: 18, px: 5, size: T_META, color: t.accent }));
       }
@@ -431,7 +385,7 @@ function renderSidebar(view, t) {
 
 function renderCenterStage(view, t) {
   const s = view.store;
-  const center = v_flex().flex_1().min_w(0).h_full().bg(t.background).overflow_hidden();
+  const center = v_flex().flex_1().min_w(0).h_full().bg(t.popover).overflow_hidden();
 
   if (!s.detail) {
     center.child(v_flex().size_full().items_center().justify_center().gap(10).p(32)
@@ -452,7 +406,7 @@ function renderCenterStage(view, t) {
   const activeArt = ordered.find(a => a.meta.id === s.activeArtifactId) || ordered[0];
 
   // ---- Calm Document Header ----
-  const header = v_flex().px(24).py(14).gap(5).border_b(1).border_color(t.hairline).flex_shrink_0();
+  const header = v_flex().px(24).py(14).gap(5).border_b(1).border_color(t.border).flex_shrink_0();
 
   const metaLine = h_flex().gap(8).items_center().min_w(0);
   metaLine.child(h_flex().gap(6).items_center().min_w(0).flex_1()
@@ -487,7 +441,7 @@ function renderCenterStage(view, t) {
 
   header.child(div().text_size(T_TITLE).font_semibold().text_color(t.foreground).child(b.title));
   if (b.summary) {
-    header.child(div().text_size(T_UI).line_height(1.45).text_color(t.secondary).child(b.summary));
+    header.child(div().text_size(T_UI).line_height(1.45).text_color(t.muted).child(b.summary));
   }
 
   const focusPeers = [...s.roomFocusByPeer.values()].filter(fp => fp.handle !== s.config.handle);
@@ -527,8 +481,8 @@ function renderRevisionDiffView(revDiff, t) {
     .child(`Revision diff · v${revDiff.from_rev} → v${revDiff.to_rev}`));
   for (const ad of revDiff.artifacts || []) {
     const col = ad.status === 'added' ? t.done : ad.status === 'removed' ? t.blocked : ad.status === 'modified' ? t.working : t.muted;
-    const block = v_flex().rounded(6).border(1).border_color(t.hairline).overflow_hidden();
-    block.child(h_flex().px(10).py(6).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.hairline)
+    const block = v_flex().rounded(6).border(1).border_color(t.border).overflow_hidden();
+    block.child(h_flex().px(10).py(6).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .child(quietTag(ad.status, t, col))
       .child(mono(div().text_size(T_UI).text_color(t.foreground).child(ad.name)))
       .when(ad.added_lines > 0 || ad.removed_lines > 0, el =>
@@ -553,14 +507,14 @@ function renderArtifactBar(view, artifact, t, { hint = null, extraAction = null 
     && view.commentAnchor?.line == null;
 
   const bar = h_flex().min_h(28).pb(10).gap(8).items_center().justify_between()
-    .border_b(1).border_color(t.hairline).min_w(0);
+    .border_b(1).border_color(t.border).min_w(0);
 
   const left = h_flex().gap(8).items_center().min_w(0).flex_1()
     .child(quietTag(kindBadge(meta.kind), t))
     .child(div().text_size(T_HEADING).font_semibold().text_color(t.foreground).truncate().child(meta.label))
     .child(mono(div().flex_shrink_0().text_size(T_META).text_color(t.muted).child(formatBytes(meta.bytes))));
   if (hint) {
-    left.child(div().flex_shrink_0().text_size(T_META).text_color(t.dim).child(`· ${hint}`));
+    left.child(div().flex_shrink_0().text_size(T_META).text_color(t.muted).child(`· ${hint}`));
   }
   bar.child(left);
 
@@ -578,7 +532,7 @@ function renderArtifactBar(view, artifact, t, { hint = null, extraAction = null 
       px: 7,
       size: T_META,
       color: hasOpen ? t.working : t.muted,
-      borderColor: hasOpen ? tint(t.working, '40') : t.hairline,
+      borderColor: hasOpen ? tint(t.working, '40') : t.border,
     }));
   }
   if (extraAction) right.child(extraAction);
@@ -589,8 +543,8 @@ function renderArtifactBar(view, artifact, t, { hint = null, extraAction = null 
     height: 22,
     px: 8,
     size: T_META,
-    color: targetedFile ? t.accent : t.secondary,
-    borderColor: targetedFile ? t.accent : t.hairline,
+    color: targetedFile ? t.accent : t.muted,
+    borderColor: targetedFile ? t.accent : t.border,
   }));
   bar.child(right);
   return bar;
@@ -627,7 +581,7 @@ function renderArtifactContent(view, artifact, t) {
       const showHeading = sec.level > 0 && sec.heading;
 
       if (idx > 0) {
-        doc.child(div().h(1).my(4).bg(tint(t.hairline, '80')));
+        doc.child(div().h(1).my(4).bg(tint(t.border, '80')));
       }
 
       const row = v_flex()
@@ -659,7 +613,7 @@ function renderArtifactContent(view, artifact, t) {
           px: 6,
           size: T_META,
           color: c.unresolved > 0 ? t.working : t.muted,
-          borderColor: c.unresolved > 0 ? tint(t.working, '40') : t.hairline,
+          borderColor: c.unresolved > 0 ? tint(t.working, '40') : t.border,
         }));
       }
       rightControls.child(actionBtn(`sec-comment-${sec.id}`, '+ Comment', cx => {
@@ -674,7 +628,7 @@ function renderArtifactContent(view, artifact, t) {
         height: 22,
         px: 6,
         size: T_META,
-        color: targeted ? t.accent : (hovered ? t.secondary : t.dim),
+        color: targeted ? t.accent : t.muted,
       }));
       headerRow.child(rightControls);
       row.child(headerRow);
@@ -694,8 +648,8 @@ function renderArtifactContent(view, artifact, t) {
             const media = s.inlineMedia.get(blk.key);
             const srcKey = `${sec.id}-${bIdx}-${blk.key}`;
             const showSrc = view.expandedInlineSources.has(srcKey);
-            const card = v_flex().my(4).rounded(7).border(1).border_color(t.hairline).bg(t.chrome).overflow_hidden();
-            card.child(h_flex().h(26).px(10).gap(8).items_center().justify_between().border_b(1).border_color(t.hairline)
+            const card = v_flex().my(4).rounded(7).border(1).border_color(t.border).bg(t.chrome).overflow_hidden();
+            card.child(h_flex().h(26).px(10).gap(8).items_center().justify_between().border_b(1).border_color(t.border)
               .child(h_flex().gap(6).items_center()
                 .child(quietTag('MMD', t))
                 .child(div().text_size(T_META).text_color(t.muted).child('Mermaid diagram')))
@@ -712,7 +666,7 @@ function renderArtifactContent(view, artifact, t) {
               card.child(div().p(8).child(renderNativeMermaidFallback(blk.source, t)));
             }
             if (showSrc) {
-              card.child(div().border_t(1).border_color(t.hairline)
+              card.child(div().border_t(1).border_color(t.border)
                 .child(renderCodeBlock(blk.source, null, null, t)));
             }
             row.child(card);
@@ -720,8 +674,8 @@ function renderArtifactContent(view, artifact, t) {
             const media = s.inlineMedia.get(blk.key);
             const srcKey = `${sec.id}-${bIdx}-${blk.key}`;
             const showSrc = view.expandedInlineSources.has(srcKey);
-            const card = v_flex().my(4).rounded(7).border(1).border_color(t.hairline).bg(t.chrome).overflow_hidden();
-            card.child(h_flex().h(26).px(10).gap(8).items_center().justify_between().border_b(1).border_color(t.hairline)
+            const card = v_flex().my(4).rounded(7).border(1).border_color(t.border).bg(t.chrome).overflow_hidden();
+            card.child(h_flex().h(26).px(10).gap(8).items_center().justify_between().border_b(1).border_color(t.border)
               .child(h_flex().gap(6).items_center()
                 .child(quietTag('SVG', t))
                 .child(div().text_size(T_META).text_color(t.muted).child('Inline graphic')))
@@ -738,7 +692,7 @@ function renderArtifactContent(view, artifact, t) {
               card.child(div().p(10).text_size(T_META).text_color(t.muted).child('Inline SVG rasterizer unavailable.'));
             }
             if (showSrc) {
-              card.child(div().border_t(1).border_color(t.hairline)
+              card.child(div().border_t(1).border_color(t.border)
                 .child(renderCodeBlock(blk.source, null, null, t)));
             }
             row.child(card);
@@ -747,14 +701,14 @@ function renderArtifactContent(view, artifact, t) {
           } else if (blk.type === 'image') {
             const matchedArtId = resolveInlineImageArtifact(blk.src, s.detail?.artifacts || []);
             const media = (matchedArtId && s.mediaPaths.get(matchedArtId)) || s.inlineMedia.get(blk.key) || null;
-            const card = v_flex().my(4).rounded(7).border(1).border_color(t.hairline).bg(t.chrome).overflow_hidden();
+            const card = v_flex().my(4).rounded(7).border(1).border_color(t.border).bg(t.chrome).overflow_hidden();
             if (media?.relPath && media.isRaster) {
               const fit = fitMediaBox(media.width, media.height, maxInlineW - 20, 420);
               card.child(h_flex().w_full().justify_center().p(10)
                 .child(image(media.relPath).w(fit.w).h(fit.h)));
               const caption = blk.title || blk.alt || blk.src;
               if (caption || matchedArtId) {
-                const capRow = h_flex().px(10).py(6).gap(8).items_center().justify_between().border_t(1).border_color(t.hairline)
+                const capRow = h_flex().px(10).py(6).gap(8).items_center().justify_between().border_t(1).border_color(t.border)
                   .child(div().flex_1().min_w(0).truncate().text_size(T_META).text_color(t.muted).child(caption || ''));
                 if (matchedArtId) {
                   capRow.child(actionBtn(`inl-img-open-${sec.id}-${bIdx}`, 'Open artifact ↗', cx => {
@@ -767,7 +721,7 @@ function renderArtifactContent(view, artifact, t) {
               card.child(h_flex().px(10).py(8).gap(8).items_center().justify_between()
                 .child(h_flex().gap(6).items_center().min_w(0).flex_1()
                   .child(quietTag('IMG', t))
-                  .child(div().flex_1().min_w(0).truncate().text_size(T_UI).text_color(t.secondary)
+                  .child(div().flex_1().min_w(0).truncate().text_size(T_UI).text_color(t.muted)
                     .child(blk.alt || blk.src)))
                 .when(/^https?:\/\//i.test(blk.src), el => el.child(actionBtn(`inl-img-ext-${sec.id}-${bIdx}`, 'Open URL ↗', cx => {
                   spawnAction(cx, acx => s.openRepoLink(acx, blk.src));
@@ -792,10 +746,10 @@ function renderArtifactContent(view, artifact, t) {
     if (media?.relPath && media.isRaster) {
       const fit = fitMediaBox(media.width, media.height, maxMediaW, 460);
       wrap.child(h_flex().w_full().justify_center().py(10)
-        .child(div().w(fit.w).h(fit.h).rounded(8).overflow_hidden().border(1).border_color(t.hairline)
+        .child(div().w(fit.w).h(fit.h).rounded(8).overflow_hidden().border(1).border_color(t.border)
           .child(image(media.relPath).w(fit.w).h(fit.h))));
     } else {
-      wrap.child(div().p(12).rounded(6).border(1).border_color(t.hairline).bg(t.chrome)
+      wrap.child(div().p(12).rounded(6).border(1).border_color(t.border).bg(t.chrome)
         .text_size(T_UI).text_color(t.muted)
         .child('SVG rasterizer (resvg / rsvg-convert / magick) unavailable on PATH.'));
     }
@@ -810,7 +764,7 @@ function renderArtifactContent(view, artifact, t) {
     if (media?.relPath) {
       const fit = fitMediaBox(media.width, media.height, maxMediaW, 480);
       wrap.child(h_flex().w_full().justify_center().py(8)
-        .child(div().w(fit.w).h(fit.h).rounded(8).overflow_hidden().border(1).border_color(t.hairline)
+        .child(div().w(fit.w).h(fit.h).rounded(8).overflow_hidden().border(1).border_color(t.border)
           .child(image(media.relPath).w(fit.w).h(fit.h))));
     }
     return wrap;
@@ -820,7 +774,7 @@ function renderArtifactContent(view, artifact, t) {
   if (meta.kind === 'diff') {
     const wrap = v_flex().gap(10).min_w(0);
     wrap.child(renderArtifactBar(view, artifact, t, { hint: 'Click any line to comment' }));
-    wrap.child(div().rounded(6).border(1).border_color(t.hairline).overflow_hidden()
+    wrap.child(div().rounded(6).border(1).border_color(t.border).overflow_hidden()
       .child(renderDiffBlock(artifact.text || '', view, meta.id, t, lineCommentCounts(allComments, meta.id))));
     return wrap;
   }
@@ -833,8 +787,8 @@ function renderArtifactContent(view, artifact, t) {
         async: true, primary: true, height: 22, px: 9, size: T_META,
       }),
     }));
-    wrap.child(v_flex().max_w(560).p(16).gap(8).rounded(8).border(1).border_color(t.hairline).bg(t.chrome)
-      .child(div().text_size(T_UI).line_height(1.5).text_color(t.secondary)
+    wrap.child(v_flex().max_w(560).p(16).gap(8).rounded(8).border(1).border_color(t.border).bg(t.chrome)
+      .child(div().text_size(T_UI).line_height(1.5).text_color(t.muted)
         .child('Interactive HTML/CSS opens in your system browser via a short-lived local loopback preview (127.0.0.1).'))
       .child(h_flex().gap(8).pt(2)
         .child(actionBtn(`open-html-${meta.id}`, 'Open in browser', cx => s.openHtmlArtifact(cx, artifact), t, {
@@ -851,20 +805,20 @@ function renderArtifactContent(view, artifact, t) {
       extraAction: actionBtn(`mmd-src-toggle-${meta.id}`, view.showMermaidSource ? 'Hide source' : 'Source', cx => {
         view.showMermaidSource = !view.showMermaidSource;
         cx.notify();
-      }, t, { subtle: true, height: 22, px: 7, size: T_META, borderColor: t.hairline }),
+      }, t, { subtle: true, height: 22, px: 7, size: T_META, borderColor: t.border }),
     }));
 
     if (companionMedia?.relPath && companionMedia.isRaster) {
       const fit = fitMediaBox(companionMedia.width, companionMedia.height, maxMediaW, 460);
       wrap.child(h_flex().w_full().justify_center().py(8)
-        .child(div().w(fit.w).h(fit.h).rounded(8).overflow_hidden().border(1).border_color(t.hairline)
+        .child(div().w(fit.w).h(fit.h).rounded(8).overflow_hidden().border(1).border_color(t.border)
           .child(image(companionMedia.relPath).w(fit.w).h(fit.h))));
     } else {
       wrap.child(renderNativeMermaidFallback(artifact.text || '', t));
     }
 
     if (view.showMermaidSource) {
-      wrap.child(div().rounded(6).border(1).border_color(t.hairline).overflow_hidden()
+      wrap.child(div().rounded(6).border(1).border_color(t.border).overflow_hidden()
         .child(renderCodeBlock(artifact.text || '', view, meta.id, t, lineCommentCounts(allComments, meta.id))));
     }
     return wrap;
@@ -873,7 +827,7 @@ function renderArtifactContent(view, artifact, t) {
   // 7. Code / Text / JSON — exact same unified bar + clickable commentable lines with inline badges!
   const wrap = v_flex().gap(10).min_w(0);
   wrap.child(renderArtifactBar(view, artifact, t, { hint: 'Click any line to comment' }));
-  wrap.child(div().rounded(6).border(1).border_color(t.hairline).overflow_hidden()
+  wrap.child(div().rounded(6).border(1).border_color(t.border).overflow_hidden()
     .child(renderCodeBlock(artifact.text || '', view, meta.id, t, lineCommentCounts(allComments, meta.id))));
   return wrap;
 }
@@ -892,7 +846,7 @@ function renderCodeBlock(text, view, artifactId, t, lineCounts = null) {
     );
     const leftBorder = targeted ? t.accent
       : lc?.unresolved > 0 ? t.working
-      : lc?.total > 0 ? t.borderStrong
+      : lc?.total > 0 ? t.input
       : t.transparent;
     const rowBg = targeted ? tint(t.accent, '12')
       : lc?.unresolved > 0 ? tint(t.working, '0a')
@@ -914,7 +868,7 @@ function renderCodeBlock(text, view, artifactId, t, lineCounts = null) {
         px: 5,
         size: T_META,
         color: lc.unresolved > 0 ? t.working : t.muted,
-        borderColor: lc.unresolved > 0 ? tint(t.working, '40') : t.hairline,
+        borderColor: lc.unresolved > 0 ? tint(t.working, '40') : t.border,
       }));
     }
 
@@ -941,9 +895,9 @@ function renderCodeBlock(text, view, artifactId, t, lineCounts = null) {
 }
 
 function renderInlineChart(chart, t, maxW = 680) {
-  const barColors = [t.accent, t.done, t.working, t.secondary];
+  const barColors = [t.accent, t.done, t.working, t.muted];
   const trackW = Math.max(120, Math.min(340, Math.round(maxW * 0.48)));
-  const card = v_flex().my(4).p(12).gap(8).rounded(7).border(1).border_color(t.hairline).bg(t.chrome);
+  const card = v_flex().my(4).p(12).gap(8).rounded(7).border(1).border_color(t.border).bg(t.chrome);
   if (chart.title) {
     card.child(h_flex().gap(6).items_center().justify_between()
       .child(h_flex().gap(6).items_center()
@@ -956,8 +910,8 @@ function renderInlineChart(chart, t, maxW = 680) {
     const col = barColors[idx % barColors.length];
     const fillW = Math.max(8, Math.round(trackW * it.ratio));
     rows.child(h_flex().gap(10).items_center().min_w(0)
-      .child(div().w(168).flex_shrink_0().truncate().text_size(T_UI).text_color(t.secondary).child(it.label))
-      .child(h_flex().w(trackW).h(14).rounded(4).bg(t.recessed).overflow_hidden().flex_shrink_0()
+      .child(div().w(168).flex_shrink_0().truncate().text_size(T_UI).text_color(t.muted).child(it.label))
+      .child(h_flex().w(trackW).h(14).rounded(4).bg(t.canvas).overflow_hidden().flex_shrink_0()
         .child(div().w(fillW).h(14).rounded(4).bg(col)))
       .child(mono(div().flex_1().min_w(0).text_right().text_size(T_META).font_medium().text_color(t.foreground).child(it.display))));
   });
@@ -970,15 +924,15 @@ function renderNativeMermaidFallback(source, t) {
   if (!edges.length && !nodes.length) {
     return div().p(12).text_size(T_UI).text_color(t.muted).child('Mermaid diagram preview unavailable.');
   }
-  const wrap = v_flex().p(14).gap(8).rounded(8).border(1).border_color(t.hairline).bg(t.chrome);
+  const wrap = v_flex().p(14).gap(8).rounded(8).border(1).border_color(t.border).bg(t.chrome);
   for (const e of edges) {
     wrap.child(h_flex().gap(8).items_center().flex_wrap()
-      .child(div().px(10).py(5).rounded(5).border(1).border_color(t.borderStrong).bg(t.background).text_size(T_UI).text_color(t.foreground).child(e.fromLabel))
+      .child(div().px(10).py(5).rounded(5).border(1).border_color(t.input).bg(t.raised).text_size(T_UI).text_color(t.foreground).child(e.fromLabel))
       .child(h_flex().gap(4).items_center()
         .child(div().text_size(T_META).text_color(t.muted).child('─'))
-        .when(Boolean(e.label), el => el.child(mono(div().px(5).py(1).rounded(3).bg(t.recessed).text_size(T_META).text_color(t.secondary).child(e.label))))
+        .when(Boolean(e.label), el => el.child(mono(div().px(5).py(1).rounded(3).bg(t.canvas).text_size(T_META).text_color(t.muted).child(e.label))))
         .child(div().text_size(T_META).text_color(t.accent).child('→')))
-      .child(div().px(10).py(5).rounded(5).border(1).border_color(t.borderStrong).bg(t.background).text_size(T_UI).text_color(t.foreground).child(e.toLabel)));
+      .child(div().px(10).py(5).rounded(5).border(1).border_color(t.input).bg(t.raised).text_size(T_UI).text_color(t.foreground).child(e.toLabel)));
   }
   return wrap;
 }
@@ -995,7 +949,7 @@ function renderDiffBlock(diffText, view, artifactId, t, lineCounts = null) {
     );
     const leftBorder = targeted ? t.accent
       : lc?.unresolved > 0 ? t.working
-      : lc?.total > 0 ? t.borderStrong
+      : lc?.total > 0 ? t.input
       : t.transparent;
     const rowBg = targeted ? tint(t.accent, '16')
       : row.type === 'add' ? tint(t.done, '12')
@@ -1023,7 +977,7 @@ function renderDiffBlock(diffText, view, artifactId, t, lineCounts = null) {
         px: 5,
         size: T_META,
         color: lc.unresolved > 0 ? t.working : t.muted,
-        borderColor: lc.unresolved > 0 ? tint(t.working, '40') : t.hairline,
+        borderColor: lc.unresolved > 0 ? tint(t.working, '40') : t.border,
       }));
     }
 
@@ -1058,17 +1012,17 @@ function renderRightRail(view, t) {
   const allThreads = groupThreads(b.comments || []);
   const openThreadCount = allThreads.filter(({ root }) => !root.resolved).length;
   const forkLabel = s.config.preferred_agent ? `Fork → ${s.config.preferred_agent}` : 'Fork agent';
-  const rail = v_flex().w(304).flex_shrink_0().h_full().bg(t.chrome).border_l(1).border_color(t.hairline).overflow_hidden();
+  const rail = v_flex().w(304).flex_shrink_0().h_full().bg(t.chrome).border_l(1).border_color(t.border).overflow_hidden();
 
   // ---- Compact Action Header ----
-  const actions = v_flex().p(10).gap(6).border_b(1).border_color(t.hairline).flex_shrink_0();
+  const actions = v_flex().p(10).gap(6).border_b(1).border_color(t.border).flex_shrink_0();
 
   actions.child(h_flex().gap(6)
     .child(actionBtn('act-approve', '✓ Approve', cx => s.submitReview(cx, 'approve'), t, {
-      async: true, subtle: true, height: 26, color: t.done, borderColor: t.hairline, disabled: s.busy,
+      async: true, subtle: true, height: 26, color: t.done, borderColor: t.border, disabled: s.busy,
     }).flex_1())
     .child(actionBtn('act-changes', 'Changes', cx => s.submitReview(cx, 'changes_requested'), t, {
-      async: true, subtle: true, height: 26, color: t.blocked, borderColor: t.hairline, disabled: s.busy,
+      async: true, subtle: true, height: 26, color: t.blocked, borderColor: t.border, disabled: s.busy,
     }).flex_1()));
 
   const totalThreads = allThreads.length;
@@ -1083,7 +1037,7 @@ function renderRightRail(view, t) {
       disabled: s.busy || totalThreads === 0,
     }).flex_1())
     .child(actionBtn('act-fork-agent', forkLabel, cx => s.forkToMyAgent(cx), t, {
-      async: true, subtle: true, height: 26, color: t.secondary, borderColor: t.hairline,
+      async: true, subtle: true, height: 26, color: t.muted, borderColor: t.border,
     }).flex_1()));
 
   // Inline Live Agent Picker (works even when Herdr Share tab is fullscreen!)
@@ -1094,7 +1048,7 @@ function renderRightRail(view, t) {
       sourceTerminal: b.context?.source_terminal || null,
     });
     const sendAll = openThreadCount === 0;
-    const picker = v_flex().p(6).gap(2).rounded(6).border(1).border_color(t.borderStrong).bg(t.background);
+    const picker = v_flex().p(6).gap(2).rounded(6).border(1).border_color(t.input).bg(t.raised);
     picker.child(h_flex().px(6).py(3).justify_between().items_center()
       .child(div().text_size(T_META).font_medium().text_color(t.muted)
         .child(sendAll ? `Send all ${totalThreads} thread(s) to:` : `Send ${openThreadCount} open thread(s) to:`))
@@ -1129,9 +1083,9 @@ function renderRightRail(view, t) {
   actions.child(h_flex().gap(4).items_center().pt(1)
     .child(div().text_size(T_META).text_color(t.muted).child('Copy as:'))
     .child(actionBtn('exp-jira', 'Jira', cx => s.exportAndCopy(cx, 'jira'), t, { async: true, height: 20, px: 5, size: T_META, color: t.muted }))
-    .child(div().text_size(T_META).text_color(t.hairline).child('·'))
+    .child(div().text_size(T_META).text_color(t.border).child('·'))
     .child(actionBtn('exp-gitlab', 'GitLab', cx => s.exportAndCopy(cx, 'gitlab'), t, { async: true, height: 20, px: 5, size: T_META, color: t.muted }))
-    .child(div().text_size(T_META).text_color(t.hairline).child('·'))
+    .child(div().text_size(T_META).text_color(t.border).child('·'))
     .child(actionBtn('exp-conf', 'Confluence', cx => s.exportAndCopy(cx, 'confluence'), t, { async: true, height: 20, px: 5, size: T_META, color: t.muted })));
 
   rail.child(actions);
@@ -1154,7 +1108,7 @@ function renderRightRail(view, t) {
     .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
     .child(label);
 
-  const fBar = h_flex().px(12).h(32).items_center().justify_between().border_b(1).border_color(t.hairline).flex_shrink_0();
+  const fBar = h_flex().px(12).h(32).items_center().justify_between().border_b(1).border_color(t.border).flex_shrink_0();
   fBar.child(h_flex().gap(10).items_center()
     .child(scopeTab('scope-all', `All (${statusFiltered.length})`, view.threadScope === 'all' && !view.focusedAnchor?.filterThreads, cx => {
       view.threadScope = 'all';
@@ -1178,11 +1132,11 @@ function renderRightRail(view, t) {
     const fArt = artMap.get(view.focusedAnchor.artifact_id);
     const fLabel = anchorDisplayLabel(view.focusedAnchor, fArt);
     rail.child(h_flex().px(12).h(26).gap(6).items_center().justify_between()
-      .bg(tint(t.accent, '10')).border_b(1).border_color(t.hairline).flex_shrink_0()
+      .bg(tint(t.accent, '10')).border_b(1).border_color(t.border).flex_shrink_0()
       .child(mono(div().flex_1().min_w(0).truncate().text_size(T_META).text_color(t.accent)
         .child(`${fArt ? `${fArt.meta.label} · ` : ''}${fLabel}`)))
       .child(actionBtn('clear-anchor-filter', 'Show all ×', cx => view.clearAnchorFocus(cx), t, {
-        height: 18, px: 5, size: T_META, color: t.secondary,
+        height: 18, px: 5, size: T_META, color: t.muted,
       })));
   }
 
@@ -1208,7 +1162,7 @@ function renderRightRail(view, t) {
     const item = v_flex().pl(10).pr(12).py(10).gap(5)
       .border_l(2).border_color(isReplyingHere || matchesFocus ? t.accent : t.transparent)
       .bg(isReplyingHere ? tint(t.accent, '0c') : matchesFocus ? tint(t.accent, '06') : t.transparent)
-      .border_b(1).border_color(idx < total - 1 ? t.hairline : t.transparent);
+      .border_b(1).border_color(idx < total - 1 ? t.border : t.transparent);
 
     item.child(h_flex().gap(6).items_center().justify_between()
       .child(h_flex().gap(6).items_center().min_w(0)
@@ -1225,7 +1179,7 @@ function renderRightRail(view, t) {
     // Clickable anchor link — jumps center pane directly to this file + section/line!
     const jumpLabel = showFilePrefix && art ? `${art.meta.label} · ${anchorLabel}` : anchorLabel;
     item.child(Button.new(`jump-th-${c.id}`).self_start().max_w_full().px(5).py(2).rounded(4)
-      .bg(t.recessed)
+      .bg(t.canvas)
       .hover(st => st.bg(t.hover))
       .on_click((_e, cx) => {
         cx.stop_propagation();
@@ -1237,25 +1191,25 @@ function renderRightRail(view, t) {
           filterThreads: false,
         });
       })
-      .child(mono(div().truncate().text_size(T_META).text_color(matchesFocus ? t.accent : t.secondary)
+      .child(mono(div().truncate().text_size(T_META).text_color(matchesFocus ? t.accent : t.muted)
         .child(`↗ ${jumpLabel}`))));
 
     if (showQuote) {
-      item.child(div().pl(8).my(1).border_l(2).border_color(t.borderStrong)
+      item.child(div().pl(8).my(1).border_l(2).border_color(t.input)
         .text_size(T_META).text_color(t.muted).truncate().child(cleanQuote));
     }
     item.child(div().text_size(T_UI).line_height(1.5)
-      .text_color(c.resolved ? t.muted : t.secondary).child(c.body));
+      .text_color(c.resolved ? t.muted : t.muted).child(c.body));
 
     // Indented nested replies
     if (replies.length) {
-      const repList = v_flex().mt(4).ml(4).pl(10).gap(6).border_l(1).border_color(t.borderStrong);
+      const repList = v_flex().mt(4).ml(4).pl(10).gap(6).border_l(1).border_color(t.input);
       for (const rep of replies) {
         repList.child(v_flex().gap(2)
           .child(h_flex().gap(6).items_center()
             .child(div().text_size(T_UI).font_medium().text_color(t.foreground).child(rep.author))
             .child(mono(div().text_size(T_META).text_color(t.muted).child(formatAge(rep.created_at_ms)))))
-          .child(div().text_size(T_UI).line_height(1.48).text_color(t.secondary).child(rep.body)));
+          .child(div().text_size(T_UI).line_height(1.48).text_color(t.muted).child(rep.body)));
       }
       item.child(repList);
     }
@@ -1276,8 +1230,8 @@ function renderRightRail(view, t) {
     for (const g of groups) {
       const isCurrentFile = g.artifactId && g.artifactId === s.activeArtifactId;
       list.child(Button.new(`th-grp-${g.artifactId || 'general'}`).w_full().px(12).py(6)
-        .bg(isCurrentFile ? tint(t.accent, '0c') : t.recessed)
-        .border_b(1).border_color(t.hairline)
+        .bg(isCurrentFile ? tint(t.accent, '0c') : t.canvas)
+        .border_b(1).border_color(t.border)
         .hover(st => st.bg(t.hover))
         .on_click((_e, cx) => {
           if (g.artifactId) view.selectFile(cx, g.artifactId);
@@ -1286,7 +1240,7 @@ function renderRightRail(view, t) {
           .when(Boolean(g.kind), el => el.child(mono(div().flex_shrink_0().text_size(T_META).font_medium()
             .text_color(isCurrentFile ? t.accent : t.muted).child(kindBadge(g.kind)))))
           .child(div().flex_1().min_w(0).truncate().text_size(T_META).font_semibold()
-            .text_color(isCurrentFile ? t.foreground : t.secondary).child(g.label))
+            .text_color(isCurrentFile ? t.foreground : t.muted).child(g.label))
           .child(mono(div().flex_shrink_0().text_size(T_META).text_color(t.muted).child(String(g.threads.length))))));
       g.threads.forEach((th, idx) => list.child(renderThreadCard(th, idx, g.threads.length, false)));
     }
@@ -1296,7 +1250,7 @@ function renderRightRail(view, t) {
   rail.child(list);
 
   // ---- Docked Composer (ALWAYS shows fixed 20px target row — unambiguous + zero layout shift!) ----
-  const comp = v_flex().p(10).gap(6).border_t(1).border_color(t.hairline).flex_shrink_0();
+  const comp = v_flex().p(10).gap(6).border_t(1).border_color(t.border).flex_shrink_0();
   const targetRow = h_flex().h(20).gap(6).items_center().justify_between().min_w(0);
   if (view.replyTo) {
     const rArt = artMap.get(view.replyTo.anchor?.artifact_id);
@@ -1319,7 +1273,7 @@ function renderRightRail(view, t) {
   }
   comp.child(targetRow);
 
-  comp.child(div().p(8).rounded(6).border(1).border_color(t.hairline).bg(t.input)
+  comp.child(div().p(8).rounded(6).border(1).border_color(t.border).bg(t.background)
     .child(Textarea.new(view.commentInput).w_full().text_size(T_UI)));
   comp.child(h_flex().justify_end()
     .child(actionBtn('post-comment', view.replyTo ? 'Reply' : 'Comment', cx => view.submitComment(cx), t, {
@@ -1345,8 +1299,8 @@ function renderShareComposer(view, t) {
     .child(actionBtn('comp-cancel', '← Back', cx => { view.mode = 'hub'; cx.notify(); }, t)));
 
   const field = (label, inputEl) => v_flex().gap(4)
-    .child(div().text_size(T_UI).font_medium().text_color(t.secondary).child(label))
-    .child(div().px(9).py(6).rounded(6).border(1).border_color(t.hairline).bg(t.input).child(inputEl));
+    .child(div().text_size(T_UI).font_medium().text_color(t.muted).child(label))
+    .child(div().px(9).py(6).rounded(6).border(1).border_color(t.border).bg(t.background).child(inputEl));
 
   inner.child(field('Title', Input.new(view.shareTitle).w_full()));
   inner.child(field('Summary', Textarea.new(view.shareSummary).w_full().text_size(T_UI)));
@@ -1365,13 +1319,13 @@ function renderShareComposer(view, t) {
         if (picked) s.selectedRecipients.delete(p.handle);
         else s.selectedRecipients.add(p.handle);
         cx.notify();
-      }, t, { subtle: true, height: 22, px: 8, size: T_META, color: picked ? t.accent : t.secondary, borderColor: picked ? t.accent : t.hairline }));
+      }, t, { subtle: true, height: 22, px: 8, size: T_META, color: picked ? t.accent : t.muted, borderColor: picked ? t.accent : t.border }));
     }
     inner.child(quickPeers);
   }
 
-  const candBox = v_flex().rounded(6).border(1).border_color(t.hairline).bg(t.chrome).overflow_hidden();
-  candBox.child(h_flex().px(12).py(8).justify_between().items_center().border_b(1).border_color(t.hairline)
+  const candBox = v_flex().rounded(6).border(1).border_color(t.border).bg(t.chrome).overflow_hidden();
+  candBox.child(h_flex().px(12).py(8).justify_between().items_center().border_b(1).border_color(t.border)
     .child(div().text_size(T_UI).font_medium().text_color(t.foreground).child('Discovered artifacts'))
     .child(actionBtn('rescan-capture', 'Rescan', cx => s.loadCapture(cx), t, { async: true, height: 20, px: 6, size: T_META })));
 
@@ -1383,7 +1337,7 @@ function renderShareComposer(view, t) {
   cands.forEach((c, idx) => {
     const checked = s.selectedCandidates.has(idx);
     candBox.child(Button.new(`cand-${idx}`).w_full().px(12).py(7)
-      .border_b(idx < cands.length - 1 ? 1 : 0).border_color(t.hairline)
+      .border_b(idx < cands.length - 1 ? 1 : 0).border_color(t.border)
       .bg(checked ? t.selected : t.transparent)
       .hover(st => st.bg(checked ? t.selected : t.hover))
       .on_click((_e, cx) => {
@@ -1421,8 +1375,8 @@ function renderSettingsPane(view, t) {
     .child('Configure your team relay and which coding agent opens when you click Fork agent.'));
 
   const field = (label, inputEl) => v_flex().gap(4)
-    .child(div().text_size(T_UI).font_medium().text_color(t.secondary).child(label))
-    .child(div().px(9).py(6).rounded(6).border(1).border_color(t.hairline).bg(t.input).child(inputEl));
+    .child(div().text_size(T_UI).font_medium().text_color(t.muted).child(label))
+    .child(div().px(9).py(6).rounded(6).border(1).border_color(t.border).bg(t.background).child(inputEl));
 
   inner.child(field('Relay URL', Input.new(view.cfgServer).w_full()));
   inner.child(field('Handle', Input.new(view.cfgHandle).w_full()));
@@ -1440,7 +1394,7 @@ function renderSettingsPane(view, t) {
     agentRow.child(actionBtn(`cfg-agent-${key}`, key, cx => {
       view.cfgAgent.set_value(key);
       cx.notify();
-    }, t, { subtle: true, height: 22, px: 8, size: T_META, color: active ? t.accent : t.secondary, borderColor: active ? t.accent : t.hairline }));
+    }, t, { subtle: true, height: 22, px: 8, size: T_META, color: active ? t.accent : t.muted, borderColor: active ? t.accent : t.border }));
   }
   inner.child(agentRow);
 
@@ -1450,8 +1404,8 @@ function renderSettingsPane(view, t) {
     .child(actionBtn('cfg-save', 'Save & reconnect', cx => view.saveSettings(cx), t, { primary: true, height: 28, px: 14 }))
     .child(actionBtn('cfg-cancel', 'Back', cx => { view.mode = 'hub'; cx.notify(); }, t, { subtle: true, height: 28, px: 12 })));
 
-  inner.child(v_flex().mt(6).p(12).gap(4).rounded(6).border(1).border_color(t.hairline).bg(t.chrome)
-    .child(mono(div().text_size(T_META).text_color(t.secondary)
+  inner.child(v_flex().mt(6).p(12).gap(4).rounded(6).border(1).border_color(t.border).bg(t.chrome)
+    .child(mono(div().text_size(T_META).text_color(t.muted)
       .child(`Connection: ${s.online ? 'online' : 'offline'} · transport: ${s.wsConnected ? 'websocket' : 'polling'}`)))
     .child(mono(div().text_size(T_META).text_color(t.muted)
       .child('CLI: `herdr-share config --set-agent omp` · Skill: `herdr-share install-skill`'))));

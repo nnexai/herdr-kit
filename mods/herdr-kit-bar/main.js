@@ -13,23 +13,12 @@ function read(key, mod) {
   return value?.schema_version === 1 && value.mod === mod ? value : null;
 }
 
-const hex6 = color => {
-  if (typeof color !== 'string' || !color.startsWith('#')) return null;
-  if (color.length === 4) return '#' + [...color.slice(1)].map(c => c + c).join('');
-  return color.length >= 7 ? color.slice(0, 7) : null;
-};
-const tint = (color, alpha) => {
-  const base = hex6(color);
-  return base ? base + alpha : color;
-};
 const fillPercent = used => used <= 0 ? 0 : Math.min(100, Math.max(1.5, Math.round(used * 10000) / 100));
 
 function usageHoverCard(vm, t) {
   const hover = vm?.hover;
-  const fg = t.foreground || '#eeeeef';
-  const borderStrong = tint(fg, '22') || t.border;
-  const track = tint(fg, '16') || t.border;
-  const card = v_flex().w(260).p(10).gap(6).rounded(7).border(1).border_color(borderStrong).bg(t.popover || t.chrome).shadow_lg();
+  const fg = t.foreground;
+  const card = v_flex().w(260).p(10).gap(6).rounded(7).border(1).border_color(t.input).bg(t.popover).shadow_lg();
   const stamp = hover?.updated ? (hover.stale ? `Stale · ${hover.updated}` : hover.updated) : (hover?.collecting ? 'Checking…' : '');
   const header = h_flex().gap(8).items_center().justify_between()
     .child(div().text_size(12).font_semibold().text_color(fg).child('Subscription limits'));
@@ -47,7 +36,7 @@ function usageHoverCard(vm, t) {
     if (hover.used !== null && !hover.unlimited) {
       const visualPct = fillPercent(hover.used);
       const barColor = hover.used > 0.95 ? t.blocked : hover.used > 0.8 ? t.working : t.accent;
-      const groove = div().w_full().h(4).rounded(2).bg(track).overflow_hidden();
+      const groove = div().w_full().h(4).rounded(2).bg(t.selected).overflow_hidden();
       if (visualPct > 0) groove.child(div().w(`${visualPct}%`).h_full().rounded(2).bg(barColor));
       peak.child(groove);
     }
