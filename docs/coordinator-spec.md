@@ -832,11 +832,12 @@ shown, once; the task stays dormant. A problem that can never go away (an
 invalid shape, an unknown kind, another incarnation, an entry no reply or
 journal line can carry, or one whose metadata is unreadable) becomes one
 `task.remote_rejected` that advances the ingested sequence and is
-acknowledged, so later entries still arrive. A result that fails its checks
-is dropped with a `remote_result_rejected` finding; a staged attachment
-that fails its transfer becomes a reference with reason
-`transfer_failed: <why>` and a `remote_attachment_rejected` finding; the
-report itself is kept. An unreachable host, a timeout or a truncated reply
+acknowledged, so later entries still arrive. A result that fails its checks,
+or that the host no longer has (`blob_unavailable`), is dropped with a
+`remote_result_rejected` finding; such a staged attachment becomes a
+reference with reason `transfer_failed: <why>` and a
+`remote_attachment_rejected` finding; the report itself is kept and
+acknowledged. An unreachable host, a timeout or a truncated reply
 acknowledges nothing. An acknowledgement renames each entry out of the
 published outbox under the task lock before deleting it, so an interrupted
 one leaves nothing later drains list. A staged copy reads, previews and

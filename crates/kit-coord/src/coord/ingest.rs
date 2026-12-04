@@ -126,8 +126,8 @@ enum Fetched {
 }
 
 /// Fetch one blob in chunks and check its size and digest. `Ok(Err)` means
-/// the blob is invalid; `Err` means the host could not be read and the entry
-/// stays for a later drain.
+/// the blob is invalid or gone from the host for good; `Err` means the host
+/// could not be read and the entry stays for a later drain.
 fn fetch(
     host: &Host,
     task: &TaskId,
@@ -150,7 +150,13 @@ fn fetch(
             ("offset", offset.to_string()),
             ("len", MAX_CHUNK.to_string()),
         ];
-        let blob: Blob = host.call_as("blob", &args, None)?;
+        let blob: Blob = match host.call_as("blob", &args, None) {
+            Ok(blob) => blob,
+            Err(e) => match e.downcast_ref::<remote::HostRefusal>() {
+                Some(r) if r.code == "blob_unavailable" => return Ok(Err(r.message.clone())),
+                _ => return Err(e),
+            },
+        };
         if blob.size != want.size || blob.sha256 != want.sha256 {
             return Ok(Err(format!("{item} changed on the host")));
         }

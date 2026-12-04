@@ -1962,6 +1962,62 @@ fn drain_rejects_another_incarnation_and_keeps_reports_whose_transfer_fails() {
     assert_eq!(env.outbox_len(&task), 1);
 }
 
+/// A blob the host no longer has is a permanent loss for that blob only:
+/// the report is kept with a finding and acknowledged, later reports still
+/// arrive and close finishes. A transport failure records nothing.
+#[test]
+fn a_report_whose_blob_is_gone_is_kept_and_later_reports_still_arrive() {
+    for (gone, finding) in [
+        ("result", "remote_result_rejected"),
+        ("a1", "remote_attachment_rejected"),
+    ] {
+        let env = Env::new();
+        let ctx = env.origin();
+        let (_, task) = env.started(&ctx);
+        let host = env.pinned(&ctx);
+        let result = env.repo.join("result.md");
+        std::fs::write(&result, "Long result").unwrap();
+        let shot = env.repo.join("shot.png");
+        std::fs::write(&shot, b"png").unwrap();
+        env.report(Filing::Report {
+            outcome: cli::ReportKind::Question,
+            summary: "which API?",
+            result: Some(&result),
+            attach: &[shot],
+            attach_ref: &[],
+        });
+        env.report(question("red or blue?"));
+        std::fs::remove_file(env.host_dir(&task).join("outbox/1").join(gone)).unwrap();
+        env.w().fail_once.push("blob".into());
+        assert!(ingest::drain(&host, &ctx.paths, &task, &|| NOW).is_err());
+        assert!(kinds_of(&ctx, "task.reported").is_empty(), "{gone}");
+        assert!(kinds_of(&ctx, "reconcile.finding").is_empty(), "{gone}");
+        assert_eq!(env.outbox_len(&task), 2);
+        ingest::drain(&host, &ctx.paths, &task, &|| NOW).unwrap();
+        let reports = kinds_of(&ctx, "task.reported");
+        let summaries: Vec<_> = reports.iter().map(|r| r.data["summary"].clone()).collect();
+        assert_eq!(summaries, ["which API?", "red or blue?"], "{gone}");
+        assert_eq!(reports[0].data["result"].is_null(), gone == "result");
+        let findings: Vec<_> = kinds_of(&ctx, "reconcile.finding")
+            .into_iter()
+            .map(|e| (e.data["code"].clone(), e.data["summary"].clone()))
+            .collect();
+        assert_eq!(findings.len(), 1, "{gone}: {findings:?}");
+        assert_eq!(findings[0].0, finding);
+        assert!(findings[0].1.as_str().unwrap().contains("is missing"), "{findings:?}");
+        let t = task_of(&ctx, &task);
+        assert_eq!(t.remote_seq, 2);
+        let staged = t.attachments[0].mode == AttachmentMode::Staged;
+        assert_eq!(staged, gone == "result");
+        if !staged {
+            assert!(t.attachments[0].reason.as_deref().unwrap().starts_with("transfer_failed: "));
+        }
+        assert_eq!(env.outbox_len(&task), 0);
+        let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+        assert_eq!(out["remote_final_seq"], 2);
+    }
+}
+
 #[test]
 fn drain_fetches_large_attachments_in_checked_chunks() {
     let env = Env::new();

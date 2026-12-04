@@ -1072,10 +1072,18 @@ fn blob(
     }
     let path = s.outbox(task).join(seq.to_string()).join(item);
     no_links(&path, SymlinkMessage::WithPath)?;
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|_| refuse("invalid_request", format!("no blob {item} in entry {seq}")))?;
+    // Gone for good, unlike a transport failure: the origin keeps the report without it.
+    let unavailable =
+        |why: &str| refuse("blob_unavailable", format!("blob {item} of entry {seq} {why}"));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(unavailable("is missing"));
+        }
+        Err(e) => return Err(e.into()),
+    };
     if !meta.is_file() {
-        return Err(refuse("invalid_request", "blob is not a regular file"));
+        return Err(unavailable("is not a regular file"));
     }
     let mut file = File::open(&path)?;
     let mut hasher = Sha256::new();
