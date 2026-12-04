@@ -605,3 +605,146 @@ fn a_question_about_an_older_revision_is_its_own_row_and_never_silences_reminder
     assert!(reminder(&j, &facts, &cfg, due).is_none());
     assert!(s.anomalies.is_empty(), "{:?}", s.anomalies);
 }
+
+/// The Board of one journal before and after a person question about the
+/// newer delegate question, shared with the native Needs you consumers
+/// (kit-coord-ui and kit-deck). Regenerate with
+/// `KIT_COORD_BOARD_OUT=<file>` and replace the testdata file with it.
+#[test]
+fn the_question_revision_board_fixture_is_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::open(&CoordPaths::new(dir.path())).unwrap();
+    let id = TaskId::parse("ws-k3m2ab-t1").unwrap();
+    let ws = id.ws();
+    j.lock()
+        .unwrap()
+        .append(
+            &Actor::Coordinator,
+            START,
+            vec![
+                (
+                    Some(ws.clone()),
+                    None,
+                    Kind::WsOpened {
+                        title: "Fix login flow".into(),
+                        repo: None,
+                        delivery_target: None,
+                        delivery_branch: None,
+                        purpose: None,
+                        request: None,
+                    },
+                ),
+                (
+                    Some(ws.clone()),
+                    Some(id.clone()),
+                    Kind::TaskPlaced {
+                        rung: 2,
+                        reason: "same workstream".into(),
+                        rejected: vec![],
+                        role: "coord-default".into(),
+                        harness: "omp".into(),
+                        model: None,
+                        effort: None,
+                        title: "Reproduce the login failure".into(),
+                        brief: "briefs/ws-k3m2ab-t1.md".into(),
+                        session_of: None,
+                        session: None,
+                        request: None,
+                        follows: None,
+                        role_hash: String::new(),
+                        brief_bytes: 0,
+                        host: None,
+                        usage: None,
+                    },
+                ),
+                (
+                    Some(ws),
+                    Some(id.clone()),
+                    Kind::TaskStarted {
+                        terminal: "t31".into(),
+                        tab: Some("tb1".into()),
+                        tab_name: "Reproduce the login failure".into(),
+                        space: "sp1".into(),
+                        cwd: "/tmp".into(),
+                        pid: None,
+                        created_ms: START,
+                        session: None,
+                        resumed: false,
+                        remote: None,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    let reported = |summary: &str| Kind::TaskReported {
+        outcome: Outcome::Question,
+        summary: summary.into(),
+        result: None,
+        attachments: vec![],
+        remote: None,
+    };
+    let asked = |qid: &str, text: &str, options: [&str; 2]| Kind::QuestionAsked {
+        qid: qid.into(),
+        text: text.into(),
+        options: Some(options.map(String::from).to_vec()),
+    };
+    task_event(&j, &id, START + 1000, reported("A?"));
+    task_event(&j, &id, START + 2000, asked("q1", "About A?", ["x", "y"]));
+    task_event(&j, &id, START + 3000, reported("B?"));
+    let older = views::board(&j.read_state().unwrap(), None, START + 4000, false);
+    task_event(&j, &id, START + 5000, asked("q2", "About B?", ["red", "blue"]));
+    let s = j.read_state().unwrap();
+    assert!(s.anomalies.is_empty(), "{:?}", s.anomalies);
+    let newer = views::board(&s, None, START + 6000, false);
+
+    // Kind, text, linked question and its options of each Needs you row.
+    let rows = |board: &serde_json::Value| {
+        board["attention"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| serde_json::json!([a["kind"], a["text"], a.get("qid"), a["options"]]))
+            .collect::<serde_json::Value>()
+    };
+    // The episode row keeps the time it began, before q1 was asked.
+    assert_eq!(
+        rows(&older),
+        serde_json::json!([
+            ["task_question", "B?", null, null],
+            ["question", "About A?", "q1", ["x", "y"]],
+        ])
+    );
+    assert_eq!(
+        rows(&newer),
+        serde_json::json!([
+            ["task_question", "B?", "q2", ["red", "blue"]],
+            ["question", "About A?", "q1", ["x", "y"]],
+        ])
+    );
+
+    let file = format!(
+        "{}\n",
+        serde_json::to_string_pretty(
+            &serde_json::json!({"older_open": older, "newer_linked": newer})
+        )
+        .unwrap()
+    );
+    if let Some(path) = std::env::var_os("KIT_COORD_BOARD_OUT") {
+        std::fs::write(path, &file).unwrap();
+        return;
+    }
+    let expected = include_str!("testdata/board-question-revisions.json");
+    if file != expected {
+        let line = file
+            .lines()
+            .zip(expected.lines())
+            .position(|(got, want)| got != want)
+            .unwrap_or_else(|| file.lines().count().min(expected.lines().count()));
+        panic!(
+            "board differs from testdata/board-question-revisions.json at line {}:\n got: {}\nwant: {}",
+            line + 1,
+            file.lines().nth(line).unwrap_or("<end>"),
+            expected.lines().nth(line).unwrap_or("<end>"),
+        );
+    }
+}

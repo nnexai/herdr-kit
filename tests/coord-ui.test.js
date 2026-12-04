@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {railRows,railModel,quickReply,sayArgs,focusAction,groupDays,dayLabel,journalRows,journalFields,
   decodeRoles,parseCliError,filterRoles,roleSummaryLine,roleCreateArgs,roleEditArgs,roleDeleteArgs,roleResetArgs,
   formatBytes,attachmentKindTag,fitPreviewBox,attachmentActions,workstreamAttachments,receiptAttachments,reportAttachments} from '../mods/kit-coord-ui/model.js';
@@ -42,11 +43,11 @@ test('needs-you uses complete authoritative questions, deduplicates linked atten
     open_questions:[{qid:'q1',ws:'w',task:'t',since_ms:3000,text:'Queue the install?',options:['Queue','Hold']},
       {qid:'q2',ws:'w',task:'t',since_ms:4000,text:'Another?',options:['Yes']}],
     attention:[{id:'b',kind:'task_question',ws:'w',task:'t',qid:'q1',since_ms:2500,text:'Delegate blocked'},
-      {id:'b2',kind:'task_question',ws:'w',task:'t',since_ms:2600,text:'Same question'},
+      {id:'b2',kind:'task_question',ws:'w',task:'t',since_ms:2600,text:'Unlinked question'},
       {id:'s',kind:'stalled',ws:'w',task:'other',since_ms:5000,text:'Stalled'}]};
   const vm=railModel({status,conversation,board,log:{entries:[]},now:6000});
   assert.deepEqual(vm.questions.map(q=>q.questionId),['q1','q2']);
-  assert.deepEqual(vm.needsYou.map(q=>q.kind),['question','question','attention']);
+  assert.deepEqual(vm.needsYou.map(q=>q.key),['attention:b2','question:q1','question:q2','attention:s']);
   assert.equal(vm.needsYou[0].title,'Project');
   assert.equal(vm.rows.find(r=>r.kind==='receipt').text,'Waiting on you ↑');
   const selection=quickReply(vm.questions[0],'Queue');
@@ -54,6 +55,17 @@ test('needs-you uses complete authoritative questions, deduplicates linked atten
   assert.equal(quickReply(vm.questions[0],'Not an option'),null);
   const after=railModel({status,conversation,board:{...board,open_questions:[],attention:[]},log:{entries:[question]},now:6000});
   assert.deepEqual(after.questions,[]); assert.equal(after.step,'Ready when you are');
+});
+test('needs-you shows a newer delegate question beside an older person question and links only by qid',() => {
+  const boards=JSON.parse(readFileSync(new URL('../crates/kit-coord/src/coord/testdata/board-question-revisions.json',import.meta.url)));
+  const cards=board=>railModel({status,conversation,board,log:{entries:[]},now:board.generated_at_ms}).needsYou
+    .map(({kind,questionId,text,options})=>({kind,questionId,text,options}));
+  assert.deepEqual(cards(boards.older_open),[
+    {kind:'attention',questionId:undefined,text:'B?',options:[]},
+    {kind:'question',questionId:'q1',text:'About A?',options:['x','y']}]);
+  assert.deepEqual(cards(boards.newer_linked),[
+    {kind:'question',questionId:'q1',text:'About A?',options:['x','y']},
+    {kind:'question',questionId:'q2',text:'About B?',options:['red','blue']}]);
 });
 test('a closed question cannot leave a receipt waiting on the person',() => {
   const ws={id:'w',title:'Work',opened_ms:1000,state:'open',tasks:[{id:'t',state:'reported',report:'question',summary:'Needs a decision'}]};

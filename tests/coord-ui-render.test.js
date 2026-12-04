@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {registerHooks} from 'node:module';
+import {readFileSync} from 'node:fs';
 
 // GPUI descriptions are single-use values: parenting consumes a builder. Model
 // this boundary so the rare off-screen-question branch cannot break the view.
@@ -34,6 +35,7 @@ TextView={markdown:()=>globalThis.railElement('markdown')},Popover={new:()=>glob
 const hostUrl = 'data:text/javascript,'+encodeURIComponent(`
 export const settings=()=>({dark:globalThis.railDark ?? true});
 export const props=()=>({}),shared=()=>null,setShared=()=>{},run=()=>{},openOverlay=()=>'',closeOverlay=()=>{};
+export const appHome=()=>'/tmp/rail-app-home',checking=()=>false;
 export const nextCommand=()=>new Promise(()=>{}),exec=()=>{throw new Error('unexpected native exec in renderer test');};
 export const theme=()=>globalThis.railDark === false
   ? {foreground:'#1b1b1e',muted:'#69696b',accent:'#1f62d0',accent_foreground:'#ffffff',
@@ -46,6 +48,8 @@ registerHooks({resolve(specifier,context,next) {
   return url ? {url,shortCircuit:true} : next(specifier,context);
 }});
 const {renderRail, palette} = await import('../mods/kit-coord-ui/render.js');
+const {railModel} = await import('../mods/kit-coord-ui/model.js');
+const {default: CoordinatorDialog} = await import('../mods/kit-coord-ui/main.js');
 function all(node) {return typeof node === 'object' && node ? [node,...node.nodes.flatMap(all)] : [];}
 function fixture(overrides = {}) {
   const vm = {rows:[],questions:[],needsYou:[],available:true,canSend:true,working:false,status:'running',elapsed:'0:00',...overrides};
@@ -64,6 +68,23 @@ test('needs-you is pinned and limited to two, with overflow reachable',() => {
   assert.ok(byId(nodes,'needs-0')); assert.ok(byId(nodes,'needs-1'));
   assert.equal(byId(nodes,'needs-2'),undefined); assert.ok(byId(nodes,'needs-all'));
   assert.ok(byId(nodes,'needs-option-0-0')); assert.ok(byId(nodes,'needs-reply-0'));
+});
+test('needs-you renders reply actions only for linked questions',() => {
+  const board = JSON.parse(readFileSync(new URL('../crates/kit-coord/src/coord/testdata/board-question-revisions.json',import.meta.url))).older_open;
+  const status = {enabled:true,state:'running',coordinator:{terminal:'c1'}};
+  const conversation = {coordinator:{terminal:'c1',status:'idle'},source:{state:'ready'},messages:[]};
+  const {view} = fixture(railModel({status,conversation,board,log:{entries:[]},now:board.generated_at_ms}));
+  view.input = {focus(){}}; view.answer = CoordinatorDialog.prototype.answer;
+  const nodes = all(renderRail(view));
+  const card = index => all(byId(nodes,`needs-${index}`));
+  const actions = index => card(index).map(n => n.attributes.id).filter(id => /^needs-(option|reply)-/.test(id || ''))
+    .map(id => [id,byId(nodes,id).nodes.at(-1)]);
+  assert.ok(card(0).some(n => n.nodes.includes('B?')));
+  assert.deepEqual(actions(0),[]);
+  assert.ok(card(1).some(n => n.nodes.includes('About A?')));
+  assert.deepEqual(actions(1),[['needs-option-1-0','x'],['needs-option-1-1','y'],['needs-reply-1','Reply…']]);
+  byId(nodes,'needs-reply-1').attributes.on_click({},{notify(){},stop_propagation(){}});
+  assert.equal(view.question.id,'q1');
 });
 test('receipt actions replace metadata on hover or selection; trace stays scoped',() => {
   const row = {key:'receipt:w',kind:'receipt',title:'Build',text:'Working',state:'running',ts_ms:1000,space:'Repo',duration:'2m',

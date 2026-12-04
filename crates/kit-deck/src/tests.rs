@@ -208,6 +208,81 @@ fn inbox_deduplicates_coordinator_and_agent_blockers() {
 }
 
 #[test]
+fn inbox_shows_a_newer_delegate_question_beside_an_older_person_question() {
+    let boards: serde_json::Value = serde_json::from_str(include_str!(
+        "../../kit-coord/src/coord/testdata/board-question-revisions.json"
+    ))
+    .unwrap();
+    let hc = HcState::default();
+    let snapshot = |name: &str| {
+        let board = &boards[name];
+        build_snapshot(
+            board["generated_at_ms"].as_u64().unwrap(),
+            &hc,
+            None,
+            Some(&board.to_string().into_bytes()),
+            None,
+        )
+    };
+    let items = |snap: &crate::model::DeckSnapshot| {
+        snap.inbox
+            .iter()
+            .map(|i| {
+                (
+                    i.id.clone(),
+                    i.kind,
+                    i.text.clone(),
+                    i.qid.clone(),
+                    i.options.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let item = |id: &str, text: &str, qid: Option<&str>, options: &[&str]| {
+        (
+            id.to_owned(),
+            InboxKind::Question,
+            text.to_owned(),
+            qid.map(str::to_owned),
+            options.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    let reply = StoredSettings::InboxAction(InboxActionSettings {
+        mode: "reply_1".into(),
+    });
+
+    let older = snapshot("older_open");
+    assert_eq!(
+        items(&older),
+        [
+            item("att:blocked-4", "B?", None, &[]),
+            item("q:q1", "About A?", Some("q1"), &["x", "y"]),
+        ]
+    );
+    assert_eq!(
+        capture_press_target(UUID_INBOX_ACTION, &reply, &older, 1),
+        PressTarget::InboxReply {
+            qid: "q1".into(),
+            option_index: 0,
+            text: "x".into(),
+        }
+    );
+    assert_eq!(
+        capture_press_target(UUID_INBOX_ACTION, &reply, &older, 0),
+        PressTarget::None
+    );
+
+    let newer = snapshot("newer_linked");
+    assert_eq!(
+        items(&newer),
+        [
+            item("q:q1", "About A?", Some("q1"), &["x", "y"]),
+            item("q:q2", "About B?", Some("q2"), &["red", "blue"]),
+        ]
+    );
+}
+
+#[test]
 fn limits_and_svg_rendering_produce_valid_escaped_data_uris() {
     let snap = fixture_snapshot(1_795_286_726_000);
     assert!(snap.limits.available);

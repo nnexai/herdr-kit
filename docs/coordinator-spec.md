@@ -469,6 +469,10 @@ question count only once in Needs you, and the item offers that question's
 options and answer. Once the delegate revised what it asks, an older open
 question is shown on its own with its options, the item offers no answer,
 and reminders resume until the person is asked about the new revision.
+Every Needs you view (the CLI board, the coordinator dialog and the Deck)
+merges a task item with a question only through this link, the item's
+`qid`: an unlinked item is shown beside any open question of its task,
+without options or an answer of its own.
 Person attention is a persistent, non-repeating bar indication, not a ping.
 
 
