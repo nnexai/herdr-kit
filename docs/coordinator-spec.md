@@ -794,8 +794,8 @@ also a key file whose content an interrupted write damaged (it must still
 be a regular file, never a link).
 Both are the person's commands. Unenrolment and placement never interleave:
 an unenrolment holds the machine's pairing lock throughout and checks for
-open tasks once under it, and a start holds it shared from its pin through
-`hello` to the journal reservation of its task.
+open tasks once under it, and a start holds it shared from before its
+enrolment check until its launch is recorded (see Launch authority below).
 
 **Who writes credentials and configuration.** Only these commands do:
 `machines enroll` adds the machine to the origin's `machines.json` and
@@ -973,6 +973,24 @@ an agent a Herdr restart revived counts as running), then releases the tab
 and only after that records the cleanup, so an interrupted cleanup is
 retried and the retry records only what is missing. The host keeps the
 task's seal as its tombstone, and `forget` on it succeeds again unchanged.
+
+**Launch authority.** Only a holder of a machine's launch authority makes a
+host call that can prepare or launch an agent, or records what a launch
+produced: the machine's pairing lock held shared while the machine is still
+enrolled under the same core id with the key the call is signed with. A
+start holds it from before its enrolment check until its launch is recorded
+(or the start settled otherwise); the watcher's recovery of an interrupted
+start holds it for the whole recovery and gives up when the machine was
+unenrolled or re-paired (`remote_not_enrolled`). Unenrolment and a close
+that cannot seal the host (`--discard-unread` while it is unreachable)
+revoke it by taking the lock exclusively: such a close waits for a start or
+recovery on that machine still in flight, and is `pairing_busy` ("a start
+on <machine> is in flight") if that takes longer than 10 s. A connected
+close needs no lock: its seal is the fence. Once an unsealed close or an
+unenrolment returned, nothing on the origin launches that task any more:
+every earlier holder has finished, later starts fail the enrolment check,
+and recovery finds the intent retired or the machine gone. Panes and
+records that already exist stay as described; nothing ends a remote pane.
 
 **Release.** Release never ends a remote delegate's pane. Ending or parking
 the last pane of a Space makes Herdr close that Space, Herdr has no

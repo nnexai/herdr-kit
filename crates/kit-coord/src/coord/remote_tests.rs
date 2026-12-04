@@ -2764,9 +2764,90 @@ fn enrolment_and_unenrolment_of_two_machines_keep_each_other() {
     assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
 }
 
-/// Finding 1: a close while the link is down, then cleanup on reconnect,
-/// keeps the seal as a tombstone: a starter that resumes afterwards is
-/// refused before anything runs.
+/// After a close that could not seal, nothing launches the task again, and
+/// after a local-only unenrolment nothing recovers it.
+fn nothing_launches_after(env: &Env, ctx: &Ctx, task: &TaskId, closed_at: usize) {
+    assert_eq!(env.runs(), closed_at, "a launch after the close returned");
+    let mut core = Core::new("development".into(), 0);
+    for _ in 0..3 {
+        env.later(130_000);
+        env.watch(ctx, &mut core);
+    }
+    assert_eq!(env.runs(), closed_at, "a launch after the close returned");
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.intents.is_empty(), "{:?}", state.intents);
+    assert_eq!(state.tasks[task].state, TaskState::Closed);
+    let w = env.w();
+    assert!(w.host_calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")));
+}
+
+/// t11 finding 4: a close that cannot seal the host revokes the launch
+/// authority of the task's machine: it waits for a start that was admitted
+/// and is still in flight, and once it returned nothing launches the task,
+/// also after a local-only unenrolment and the link coming back.
+#[test]
+fn an_unsealed_close_waits_for_an_admitted_start_and_nothing_launches_afterwards() {
+    let actor = person().actor();
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "prepare",
+        served: false,
+        gate: gate.clone(),
+    });
+    let args = env.args(&ws, "coord-default");
+    let (closed_at, started) = std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the prepare", || env.w().execs.iter().any(|v| v == "prepare"));
+        env.w().machine_state = "disconnected".into();
+        let world = env.world.clone();
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            world.lock().unwrap().machine_state = "connected".into();
+            release(&gate);
+        });
+        place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap();
+        let closed_at = env.runs();
+        remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+        (closed_at, starter.join().unwrap())
+    });
+    if closed_at > 0 {
+        // The start launched while the close waited: it owns its agent.
+        started.unwrap();
+        let started = kinds_of(&ctx, "task.started").pop().unwrap();
+        let closed = kinds_of(&ctx, "task.closed").pop().unwrap();
+        assert!(started.seq < closed.seq);
+        let state = ctx.journal().unwrap().read_state().unwrap();
+        assert!(state.resources.iter().any(|r| {
+            r.task.as_ref() == Some(&task) && r.r.r#type == ResType::Tab && r.owned
+        }));
+    }
+    nothing_launches_after(&env, &ctx, &task, closed_at);
+
+    // The start's process is gone with its intent left: the close does not wait.
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().fail_once.push("prepare".into());
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    env.w().machine_state = "disconnected".into();
+    place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap();
+    let closed_at = env.runs();
+    remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+    env.w().machine_state = "connected".into();
+    nothing_launches_after(&env, &ctx, &task, closed_at);
+}
+
+/// Finding 1: a close while the link is down cannot seal the host, so it is
+/// refused while a start on the machine is in flight (`pairing_busy`) and
+/// changes nothing; once that start ended, the close and the cleanup on
+/// reconnect keep the seal as a tombstone: a stale launch is refused before
+/// anything runs.
 #[test]
 fn a_stale_starter_after_close_and_cleanup_is_refused_before_dispatch() {
     let env = Env::new();
@@ -2784,16 +2865,23 @@ fn a_stale_starter_after_close_and_cleanup_is_refused_before_dispatch() {
         let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
         wait_until("the prepare", || env.w().execs.iter().any(|v| v == "prepare"));
         env.w().machine_state = "unreachable".into();
-        place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap();
-        env.w().machine_state = "connected".into();
-        let mut core = Core::new("development".into(), 0);
-        env.watch(&ctx, &mut core);
-        assert!(task_of(&ctx, &task).remote_cleanup.is_none());
-        assert!(env.tombstone_only(&task));
+        let before = env.journal(&ctx);
+        let err = place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap_err();
+        assert_eq!(code(&err), "pairing_busy", "{err:#}");
+        let message = format!("{err:#}");
+        assert!(message.contains(&format!("a start on {MACHINE} is in flight")), "{message}");
+        assert_eq!(env.journal(&ctx), before);
+        // The prepare is served; the launch finds the link down.
         release(&gate);
         let err = starter.join().unwrap().unwrap_err();
-        assert_eq!(code(&err), "task_sealed", "{err:#}");
+        assert_eq!(code(&err), "remote_unreachable", "{err:#}");
     });
+    place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap();
+    env.w().machine_state = "connected".into();
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert!(env.tombstone_only(&task));
     let err = env
         .pinned(&ctx)
         .call("launch", &remote::task_arg(task.as_str()), None)

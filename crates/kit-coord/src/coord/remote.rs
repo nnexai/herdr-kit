@@ -599,6 +599,29 @@ impl Host {
             exec: ctx.hc.executor(),
         })
     }
+    /// The machine's launch authority: its pairing lock held shared while it
+    /// is still enrolled under this core id with the key this host signs
+    /// with. Only its holder prepares or launches an agent or records what a
+    /// launch produced; an unenrolment or a close that cannot seal the host
+    /// revokes it by taking the lock exclusively.
+    pub fn authority(&self, paths: &CoordPaths) -> Result<fs::File> {
+        let pairing = paths.pairing_lock(&self.machine, false)?;
+        let enrolled = Machines::load(paths)?
+            .machines
+            .get(&self.machine)
+            .is_some_and(|m| m.core_id == self.core_id);
+        let keyed = matches!(
+            load_key(&origin_key_path(paths, &self.machine)),
+            Ok(Some(key)) if key.bytes() == self.key.bytes()
+        );
+        if !enrolled || !keyed {
+            return Err(error::refused(
+                "remote_not_enrolled",
+                format!("machine {} was unenrolled or re-paired", self.machine),
+            ));
+        }
+        Ok(pairing)
+    }
     /// Run `verb` on the host with `args` and an optional body, and return the
     /// verified reply. The request is addressed by the pinned core id and
     /// signed; anything but a reply signed by the same key for this very

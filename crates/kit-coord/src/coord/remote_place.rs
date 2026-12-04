@@ -502,9 +502,11 @@ pub fn task_start(
             ),
         });
     }
-    // Shared until the task is reserved: an unenrolment of the machine waits
-    // for this start and then sees its task, or this start sees it gone.
-    let pairing = ctx.paths.pairing_lock(&machine, false)?;
+    // The machine's launch authority, shared from before the enrolment check
+    // until the start settled: an unenrolment or a close that cannot seal
+    // the host takes it exclusively, so it waits for this start and then
+    // sees its task, or this start sees the machine gone.
+    let authority = ctx.paths.pairing_lock(&machine, false)?;
     if !remote::Machines::load(&ctx.paths)?
         .machines
         .contains_key(&machine)
@@ -624,7 +626,6 @@ pub fn task_start(
     items.push(entry(Kind::ResIntent(intent)));
     l.append(&c.actor(), ctx.now(), items)?;
     drop(l);
-    drop(pairing);
 
     // A refusal decides nothing alone: only a seal reply without a launch
     // closes the task. Any other failure keeps the intent, and the watcher
@@ -681,6 +682,7 @@ pub fn task_start(
             ));
         }
     }
+    drop(authority);
     let terminal = &started.launch.incarnation.terminal;
     let address = host.address(terminal);
     let app_address = format!("{}/{}", host.machine, terminal);
@@ -728,6 +730,7 @@ pub fn recover_intent(
     if p.core_id != host.core_id {
         return Ok(());
     }
+    let _authority = host.authority(paths)?;
     let j = Journal::with_context(paths, super::new_op()?, None)?;
     let state = j.read_state()?;
     let Some(t) = state.tasks.get(task).filter(|t| t.state == TaskState::Placed) else {
@@ -1009,6 +1012,21 @@ pub fn task_close(
         Ok(host) => host,
         Err(e) if !discard_unread => return Err(e),
         Err(_) => {
+            // Without a seal the close revokes the machine's launch
+            // authority instead: a start or recovery in flight finishes
+            // first, and none can launch the task once it is closed.
+            let revoked = ctx.paths.pairing_lock(&pinned.machine, true).map_err(|e| {
+                if super::error::exit_of(&e).0 != "pairing_busy" {
+                    return e;
+                }
+                super::error::not_ready(
+                    "pairing_busy",
+                    format!(
+                        "a start on {} is in flight; retry the close when it ended",
+                        pinned.machine
+                    ),
+                )
+            })?;
             let seq = close(
                 RemoteClose {
                     final_seq: None,
@@ -1016,6 +1034,7 @@ pub fn task_close(
                 },
                 None,
             )?;
+            drop(revoked);
             let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
             return Ok(json!({"seq": seq, "checks": checks, "discarded_unread": true}));
         }
