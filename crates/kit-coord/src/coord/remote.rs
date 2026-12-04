@@ -827,6 +827,10 @@ pub fn enroll(
             format!("{machine} is already enrolled; unenroll it first"),
         ));
     }
+    let path = origin_key_path(&ctx.paths, machine);
+    if key_file_present(&path)? {
+        return Err(leftover_key("remote_key_exists", machine));
+    }
     let reach = Reach::read(ctx).map_err(|e| {
         error::refused("remote_unreachable", format!("cannot list Herdr machines: {e:#}"))
     })?;
@@ -847,7 +851,6 @@ pub fn enroll(
         .ok_or_else(|| error::refused("remote_unreachable", "machine reports no core id"))?;
     let origin = ctx.hc.core()?.id;
     let key = read_pairing_file(key_file)?;
-    let path = origin_key_path(&ctx.paths, machine);
     ctx.paths.ensure()?;
     store_new_key(&path, &key)?;
     let enrolled = Enrolled {
@@ -888,15 +891,29 @@ pub fn enroll(
     }))
 }
 
+/// The refusal for an alias whose pairing key outlived its entry in
+/// `machines.json`: an enrolment or unenrolment was interrupted.
+fn leftover_key(code: &'static str, machine: &str) -> anyhow::Error {
+    error::refused(
+        code,
+        format!(
+            "{machine} is not enrolled in machines.json but its pairing key remains from an interrupted enrolment or unenrolment; run `kit-coord machines unenroll {machine} --local-only`"
+        ),
+    )
+}
+
 /// `kit-coord machines unenroll`: the host forgets this origin's key on a
 /// signed request once it holds no more than the seal tombstones of its
-/// tasks, then this coordinator forgets the machine and its own key. With
-/// `local_only` the host is not contacted: the explicit recovery when it
-/// already forgot the key (an earlier reply was lost) or cannot be reached.
-/// Every task pinned to the machine must be closed first; host cleanup
-/// still pending for them is given up, and what the host holds stays there.
-/// The machine's pairing is held exclusively throughout, so no start
-/// reserves a task on it meanwhile.
+/// tasks, then this coordinator gives up the host cleanup still pending for
+/// the machine's tasks (what the host holds stays there), removes its own
+/// key and, last, the machine's entry. With `local_only` the host is not
+/// contacted: the explicit recovery when it already forgot the key (an
+/// earlier reply was lost) or cannot be reached; it also finishes an alias
+/// whose entry is gone but whose key remains. Every task pinned to the
+/// machine must be closed first. The machine's pairing is held exclusively
+/// throughout, which revokes its launch authority: no start or recovery on
+/// it acts meanwhile. Each step is durable before the next, and a retry of
+/// the same or the named command finishes the job from any prefix.
 pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Result<Value> {
     let not_enrolled = || {
         error::refused(
@@ -908,8 +925,14 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         return Err(not_enrolled());
     }
     let _pairing = ctx.paths.pairing_lock(machine, true)?;
-    if !Machines::load(&ctx.paths)?.machines.contains_key(machine) {
+    let listed = Machines::load(&ctx.paths)?.machines.contains_key(machine);
+    let key = origin_key_path(&ctx.paths, machine);
+    let keyed = key_file_present(&key)?;
+    if !listed && !keyed {
         return Err(not_enrolled());
+    }
+    if !listed && !local_only {
+        return Err(leftover_key("remote_not_enrolled", machine));
     }
     let on_machine = |t: &&Task| t.host.as_ref().is_some_and(|h| h.machine == machine);
     let j = ctx.journal()?;
@@ -928,17 +951,28 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         ));
     }
     if !local_only {
+        let lost = |why: String, origin: &str| {
+            error::refused(
+                "remote_unauthenticated",
+                format!(
+                    "{why}. Run `kit-coord machines unenroll {machine} --local-only` here; if {machine} still holds the key, run `kit-coord remote unpair --origin {origin}` there"
+                ),
+            )
+        };
+        if !keyed {
+            return Err(lost(
+                format!("this coordinator's key for {machine} is gone: an earlier unenroll was interrupted"),
+                &ctx.hc.core()?.id,
+            ));
+        }
         let host = Host::pin(ctx, machine)?;
         host.call("unpair", &[], None).map_err(|e| {
             if refusal(&e) != Some("remote_unauthenticated") {
                 return passed_on(e);
             }
-            error::refused(
-                "remote_unauthenticated",
-                format!(
-                    "{machine} does not accept this coordinator's key; it forgot it already if an earlier unenroll lost its reply. Run `kit-coord machines unenroll {machine} --local-only` here; if {machine} still holds the key, run `kit-coord remote unpair --origin {}` there",
-                    host.origin
-                ),
+            lost(
+                format!("{machine} does not accept this coordinator's key; it forgot it already if an earlier unenroll lost its reply"),
+                &host.origin,
             )
         })?;
     }
@@ -977,10 +1011,16 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
     }
     lock.append(actor, ctx.now(), items)?;
     drop(lock);
-    Machines::update(&ctx.paths, |machines| {
-        machines.remove(machine);
-    })?;
-    remove_key(&origin_key_path(&ctx.paths, machine))?;
+    // The key goes before the alias: while the alias is listed a retry finds
+    // it, and once it is gone `--local-only` still finds the key.
+    if keyed {
+        remove_key(&key)?;
+    }
+    if listed {
+        Machines::update(&ctx.paths, |machines| {
+            machines.remove(machine);
+        })?;
+    }
     Ok(json!({ "machine": machine, "unenrolled": true }))
 }
 

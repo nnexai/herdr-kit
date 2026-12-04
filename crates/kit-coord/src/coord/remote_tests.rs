@@ -2764,6 +2764,81 @@ fn enrolment_and_unenrolment_of_two_machines_keep_each_other() {
     assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
 }
 
+/// t11 finding 5: whatever durable prefix of a connected unenrolment a crash
+/// left, the retry it names finishes the job, and the machine pairs again.
+#[test]
+fn an_interrupted_unenrolment_is_completed_by_a_retry_from_every_durable_prefix() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let actor = person().actor();
+    for prefix in [
+        "host unpaired",
+        "journal appended",
+        "origin key removed",
+        "alias missing",
+        "alias missing, key damaged",
+    ] {
+        let env = Env::new();
+        let (ctx, hctx) = (env.origin(), env.host());
+        let (_, task) = env.started(&ctx);
+        place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+        env.finish("t1");
+        let mut core = Core::new("development".into(), 0);
+        env.watch(&ctx, &mut core);
+        assert!(env.tombstone_only(&task));
+        let map = remote::Machines::path(&ctx.paths);
+        let key = remote::origin_key_path(&ctx.paths, MACHINE);
+        let (map_before, key_before) = (std::fs::read(&map).unwrap(), std::fs::read(&key).unwrap());
+        let journal_before = journal_files(&ctx);
+        remote::unenroll(&ctx, &actor, MACHINE, false).unwrap();
+        let restore_key = |bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&key)
+                .unwrap();
+            std::io::Write::write_all(&mut file, bytes).unwrap();
+        };
+        let restore_map = || std::fs::write(&map, &map_before).unwrap();
+        match prefix {
+            "host unpaired" => {
+                for path in journal_files(&ctx).into_keys() {
+                    std::fs::remove_file(path).unwrap();
+                }
+                for (path, bytes) in &journal_before {
+                    std::fs::write(path, bytes).unwrap();
+                }
+                let _ = std::fs::remove_file(&ctx.paths.state);
+                restore_key(&key_before);
+                restore_map();
+            }
+            "journal appended" => {
+                restore_key(&key_before);
+                restore_map();
+            }
+            "origin key removed" => restore_map(),
+            "alias missing" => restore_key(&key_before),
+            _ => restore_key(&key_before[..5]),
+        }
+        if let Err(err) = remote::unenroll(&ctx, &actor, MACHINE, false) {
+            let message = format!("{err:#}");
+            let local = format!("machines unenroll {MACHINE} --local-only");
+            assert!(message.contains(&local), "{prefix}: {message}");
+            remote::unenroll(&ctx, &actor, MACHINE, true)
+                .unwrap_or_else(|e| panic!("{prefix}: {e:#}"));
+        }
+        let machines = remote::Machines::load(&ctx.paths).unwrap().machines;
+        assert!(!machines.contains_key(MACHINE), "{prefix}");
+        assert!(!key.exists(), "{prefix}");
+        let fresh = env.keygen("fresh.key");
+        if remote::host_key_path(&hctx.paths, ORIGIN).exists() {
+            host::unpair(&hctx, ORIGIN).unwrap();
+        }
+        host::pair(&hctx, ORIGIN, &fresh).unwrap();
+        env.enroll(&ctx, &fresh).unwrap_or_else(|e| panic!("{prefix}: {e:#}"));
+    }
+}
+
 /// After a close that could not seal, nothing launches the task again, and
 /// after a local-only unenrolment nothing recovers it.
 fn nothing_launches_after(env: &Env, ctx: &Ctx, task: &TaskId, closed_at: usize) {

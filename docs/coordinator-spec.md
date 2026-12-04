@@ -782,8 +782,10 @@ first 8 hex digits of its SHA-256) does. `kit-coord machines unenroll
 <machine>` needs every task on the machine closed and sends a signed
 `unpair`; the host deletes its key once it holds nothing of the origin's
 tasks but their close markers (`remote_tasks_remain`), then the origin
-deletes its own key and entry. If the host already forgot the key (an
-earlier unenroll lost its reply), the signed request is refused and the
+gives up host cleanup still pending, deletes its own key and, last, the
+machine's entry. If the host already forgot the key (an earlier unenroll
+lost its reply), or the origin's key is already gone (an interrupted
+unenroll), the unenroll is refused (`remote_unauthenticated`) and the
 error names the two explicit recoveries: `kit-coord machines unenroll
 <machine> --local-only` forgets the machine on the origin without
 contacting it (refused while a task on it is open; host cleanup still
@@ -792,7 +794,14 @@ and `kit-coord remote unpair --origin <core id>` on
 the host deletes that origin's key there under the same rule as `unpair`,
 also a key file whose content an interrupted write damaged (it must still
 be a regular file, never a link).
-Both are the person's commands. Unenrolment and placement never interleave:
+Both are the person's commands. `--local-only` also finishes a machine whose
+entry is already gone but whose key file remains (an interrupted enrol or
+unenrol); the key is removed whatever its content. An ordinary unenroll of
+such a machine, and an enrol of it (`remote_key_exists`), are refused naming
+`--local-only`. Every step of an unenrolment is durable before the next, so
+after any interruption a retry of the same or the named command finishes
+it, and the machine can be paired and enrolled again.
+Unenrolment and placement never interleave:
 an unenrolment holds the machine's pairing lock throughout and checks for
 open tasks once under it, and a start holds it shared from before its
 enrolment check until its launch is recorded (see Launch authority below).
