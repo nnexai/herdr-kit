@@ -202,6 +202,9 @@ pub struct ResourceRef {
     /// The original placement of a remote task's tab intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemotePlacement>,
+    /// The core a remote Space was adopted on; rung 2 reuses the Space only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_id: Option<String>,
 }
 impl ResourceRef {
     /// A resource identified only by type and name; callers fill in what applies.
@@ -219,6 +222,7 @@ impl ResourceRef {
             space: None,
             tab: None,
             remote: None,
+            core_id: None,
         }
     }
 }

@@ -1278,6 +1278,7 @@ mod tests {
             space: Some("sp".into()),
             tab: None,
             remote: None,
+            core_id: None,
         };
         j.lock()
             .unwrap()
@@ -1417,6 +1418,7 @@ mod tests {
             space: Some("sp".into()),
             tab: None,
             remote: None,
+            core_id: None,
         };
         j.lock()
             .unwrap()

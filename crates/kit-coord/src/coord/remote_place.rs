@@ -2,7 +2,7 @@
 //! recovering a launch whose reply was lost, messaging its agent and closing
 //! it. Every refusal happens before the journal changes, nothing falls back
 //! to local, and every mutation is addressed to the pinned core.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -70,6 +70,42 @@ pub(super) fn target(
         )),
         _ => Ok(derived),
     }
+}
+
+/// Rung 2 reuses the workstream's remote Space only while it is the one it
+/// adopted: on the core its machine is pinned to now, shown by the app under
+/// that machine, with the recorded folder. Anything else is placed explicitly
+/// with rung 3, so a re-enrolled alias never silently receives the task.
+fn continuous(
+    state: &State,
+    ws: &WsId,
+    snapshot: &AppSnapshot,
+    host: &Host,
+    space: &str,
+    cwd: &Path,
+) -> Result<()> {
+    let adopted = state.resources.iter().any(|r| {
+        r.r.r#type == ResType::Space
+            && r.r.name == space
+            && r.ws.as_ref() == Some(ws)
+            && !r.released
+            && r.r.core_id.as_deref() == Some(host.core_id.as_str())
+            && r.r.folder.as_deref() == Some(cwd)
+    });
+    let mut spaces = snapshot.spaces.iter().filter(|s| s.id == space);
+    let shown = spaces.next().is_some_and(|s| {
+        s.machine.as_deref() == Some(host.machine.as_str()) && Path::new(&s.folder) == cwd
+    }) && spaces.next().is_none();
+    if adopted && shown {
+        return Ok(());
+    }
+    Err(refuse(
+        "remote_space_changed",
+        format!(
+            "space {space} is no longer the one this workstream adopted on {}; place the task explicitly with rung 3",
+            host.machine
+        ),
+    ))
 }
 
 /// The host's `prepare` reply.
@@ -371,6 +407,9 @@ pub fn task_start(
     let raw_space = remote::local_of(&space).to_owned();
     // Reachability and identity are checked before anything is recorded.
     let host = Host::pin(ctx, &machine)?;
+    if a.space.is_none() {
+        continuous(&state, &ws, snapshot, &host, &space, &cwd)?;
+    }
     let role_name = a
         .role
         .clone()
@@ -431,6 +470,7 @@ pub fn task_start(
         let mut r = ResourceRef::new(ResType::Space, space.clone());
         r.folder = Some(cwd.clone());
         r.label = space_label.clone();
+        r.core_id = Some(host.core_id.clone());
         items.push(entry(Kind::ResAdopted(r)));
     }
     let mut intent = ResourceRef::new(ResType::Tab, id.as_str());

@@ -1767,6 +1767,59 @@ fn a_retargeted_alias_receives_nothing() {
     assert!(env.journal(&ctx).iter().all(|k| k != "task.placed"));
 }
 
+/// Rung 2 reuses the workstream's remote Space only on the core, app Space
+/// and folder it was adopted with; anything else is refused before any host
+/// call and changes nothing.
+#[test]
+fn rung_two_needs_the_adopted_space_on_its_core() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (ws, _) = env.started(&ctx);
+    let rung_two = || {
+        let mut a = env.args(&ws, "coord-default");
+        a.rung = 2;
+        a.space = None;
+        a.rejected = vec!["1=no session".into()];
+        a
+    };
+    let refused = || {
+        env.w().execs.clear();
+        let before = env.journal(&ctx);
+        let err = place::task_start(&ctx, &person(), &rung_two()).unwrap_err();
+        assert_eq!(code(&err), "remote_space_changed", "{err:#}");
+        let execs = env.w().execs.clone();
+        assert!(execs.is_empty(), "{execs:?}");
+        assert_eq!(env.journal(&ctx), before);
+        assert_eq!(env.runs(), 1);
+    };
+    // The app no longer shows the Space.
+    let space = env.w().spaces.remove(0);
+    refused();
+    // It shows it with another folder.
+    let mut moved = space.clone();
+    moved.folder = env.b.path().join("work").to_string_lossy().into_owned();
+    env.w().spaces.push(moved);
+    refused();
+    env.w().spaces[0] = space;
+    // The alias is enrolled again, on another core that shows the same Space.
+    let enrol = |core: &str| {
+        let mut machines = remote::Machines::load(&ctx.paths).unwrap();
+        machines.machines.get_mut(MACHINE).unwrap().core_id = core.into();
+        machines.save(&ctx.paths).unwrap();
+        let mut w = env.w();
+        w.machine_id = core.into();
+        w.core_b = core.into();
+    };
+    enrol("core-b2");
+    refused();
+    // Back on the adopted core, Space and folder: rung 2 places.
+    enrol(CORE_B);
+    let out = place::task_start(&ctx, &person(), &rung_two()).unwrap();
+    assert_eq!(out["host"]["core_id"], CORE_B);
+    assert_eq!(out["space"], format!("{MACHINE}/sp1"));
+    assert_eq!(env.runs(), 2);
+}
+
 /// Fault 13: a lost launch reply is recovered without a second run.
 #[test]
 fn a_lost_launch_reply_never_launches_twice() {

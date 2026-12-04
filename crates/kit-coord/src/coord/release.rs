@@ -934,6 +934,7 @@ mod tests {
                 space: Some("sp".into()),
                 tab: Some("tb".into()),
                 remote: None,
+                core_id: None,
             },
             ws: Some(id),
             task: Some(tid),

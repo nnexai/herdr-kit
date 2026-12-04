@@ -813,9 +813,14 @@ report ingestion and release requires an exact match; a mismatch retains the
 task with a finding and nothing is sent or ended.
 
 **Placement.** `task start --rung 3 --space <machine>/<id>`, or rung 2 into a
-remote workstream space. The order is: pin, `hello`, the usage gate (the
-host's own usage, same rules and `--allow-exhausted`), then journal
-`task.placed` with `host` and `usage`, `res.adopted` for the Space and the
+remote workstream space. Rung 2 reuses that Space only while it is the one
+adopted: the machine is still pinned to the core the Space was adopted on,
+the app shows the Space under that machine, and its folder is the recorded
+one; otherwise it is refused before any host call (`remote_space_changed`)
+and the task is placed explicitly with rung 3. The order is: pin, `hello`,
+the usage gate (the host's own usage, same rules and `--allow-exhausted`),
+then journal `task.placed` with `host` and `usage`, `res.adopted` for the
+Space (with the core it was adopted on) and the
 tab intent carrying the original placement (machine, core id, Space, cwd,
 role, brief digest) before any host call that acts. Then `prepare` and
 `task.remote_prepared` (canonical cwd, checkout, pinned program), `launch`,
