@@ -9,7 +9,7 @@ use super::kinds::{
     Rejected, RemoteClose, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
 };
 
-pub const FOLD_VERSION: u32 = 16;
+pub const FOLD_VERSION: u32 = 17;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -196,7 +196,8 @@ pub struct Task {
     #[serde(default)]
     pub remote_cleanup: Option<String>,
     /// A launch was issued for the task (its host prepared it) and no host
-    /// seal, start, ambiguity or sealed close has settled it yet.
+    /// seal, start or sealed close has settled it yet; a dispatch without
+    /// a record stays unresolved until its host proves the outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_unresolved: bool,
     /// How the host outbox was settled when the task closed.

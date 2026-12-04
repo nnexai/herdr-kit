@@ -616,8 +616,13 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     )
                 });
             }
-            // Only a close that sealed the host settles an issued launch.
-            if remote.as_ref().is_some_and(|close| close.final_seq.is_some()) {
+            // Only a close that sealed the host settles an issued launch, and
+            // only when the seal showed no dispatch: a dispatch without a
+            // record is journaled as ambiguous before the close, and its
+            // cleanup settles it once the host proves the outcome.
+            if remote.as_ref().is_some_and(|close| close.final_seq.is_some())
+                && t.remote_ambiguous.is_none()
+            {
                 t.launch_unresolved = false;
             }
             t.remote_close = remote;
@@ -652,7 +657,6 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 return;
             };
             t.remote_ambiguous = Some(reason);
-            t.launch_unresolved = false;
             let task = e.task.clone();
             s.intents
                 .retain(|_, i| !(i.r.remote.is_some() && i.task == task));

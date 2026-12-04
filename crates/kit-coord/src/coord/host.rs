@@ -92,6 +92,50 @@ pub struct Launched {
 struct Sealed {
     final_seq: u64,
 }
+/// `dispatched.json`: when, and in which boot of this host, a launch of the
+/// task was handed to hc.
+#[derive(Debug, Serialize, Deserialize)]
+struct Dispatched {
+    ms: u64,
+    boot_id: String,
+}
+/// `outcome.json`: the terminal a dispatched launch without a record
+/// created, as this host first saw it.
+#[derive(Debug, Serialize, Deserialize)]
+struct Outcome {
+    pane: String,
+}
+/// What this host can prove of a task's launch, under the task lock.
+#[derive(Debug)]
+enum Dispatch {
+    /// Nothing was dispatched.
+    None,
+    /// The launch is recorded in `launch.json`.
+    Recorded,
+    /// Dispatched without a record, and this local terminal of the task appeared.
+    Pane(String),
+    /// Dispatched in an earlier boot, and no terminal of the task exists.
+    Ended,
+    /// Dispatched without a record or a terminal yet: a native run may still create one.
+    Unsettled,
+}
+impl Dispatch {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Recorded => "recorded",
+            Self::Pane(_) => "pane",
+            Self::Ended => "ended",
+            Self::Unsettled => "unsettled",
+        }
+    }
+    fn pane(&self) -> Option<&str> {
+        match self {
+            Self::Pane(pane) => Some(pane),
+            _ => None,
+        }
+    }
+}
 
 /// The state of a task's bound agent as this host observes it now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,10 +299,10 @@ impl<'a> Served<'a> {
     fn launched(&self, task: &TaskId) -> Result<Option<Launched>> {
         read_json(&self.dir(task).join("launch.json"))
     }
-    /// Whether a launch of the task was handed to hc: from then on a
-    /// terminal may exist whatever the launch answered.
-    fn dispatched(&self, task: &TaskId) -> Result<bool> {
-        Ok(read_json::<u64>(&self.dir(task).join("dispatched.json"))?.is_some())
+    /// When a launch of the task was handed to hc: from then on a terminal
+    /// may exist whatever the launch answered.
+    fn dispatched(&self, task: &TaskId) -> Result<Option<Dispatched>> {
+        read_json(&self.dir(task).join("dispatched.json"))
     }
     fn sealed(&self, task: &TaskId) -> Result<Option<Sealed>> {
         read_json(&self.dir(task).join("sealed.json"))
@@ -271,12 +315,13 @@ impl<'a> Served<'a> {
             && term.label("coord.task") == Some(p.task.as_str())
             && term.label("coord.ws") == Some(p.ws.as_str())
     }
-    /// The terminals on this host labelled for this origin's `task`, live
-    /// or not: the bound incarnation, a replacement or one never bound.
-    fn task_terms(&self, task: &TaskId) -> Result<Vec<Term>> {
+    /// The terminals on this host labelled for this origin's `task`: the
+    /// bound incarnation, a replacement or one never bound; live ones only
+    /// unless `all`.
+    fn task_terms(&self, task: &TaskId, all: bool) -> Result<Vec<Term>> {
         let hc = &self.ctx.hc;
         let mut terms = Vec::new();
-        for address in hc.list(false, Some(("coord.task", task.as_str())))? {
+        for address in hc.list(all, Some(("coord.task", task.as_str())))? {
             if let Some(term) = hc.get(&address)? {
                 if term.label("coord.origin") == Some(self.id.as_str()) {
                     terms.push(term);
@@ -985,7 +1030,7 @@ fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     if let Some(launched) = s.launched(task)? {
         return Ok(json!({ "launch": launched }));
     }
-    if s.dispatched(task)? {
+    if s.dispatched(task)?.is_some() {
         return Err(refuse(
             "launch_ambiguous",
             format!(
@@ -998,7 +1043,7 @@ fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
         return Err(refuse("task_sealed", "the task was closed"));
     }
     let p = s.prepared(task)?;
-    if s.task_terms(task)?.iter().any(|t| s.labelled(t, &p)) {
+    if s.task_terms(task, false)?.iter().any(|t| s.labelled(t, &p)) {
         return Err(refuse(
             "launch_ambiguous",
             format!(
@@ -1022,7 +1067,11 @@ fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
         argv: p.argv.clone(),
     };
     let dir = s.dir(task);
-    write_json(&dir.join("dispatched.json"), &wall_ms())?;
+    let dispatched = Dispatched {
+        ms: wall_ms(),
+        boot_id: boot_id()?,
+    };
+    write_json(&dir.join("dispatched.json"), &dispatched)?;
     // A terminal may exist from here on: nothing is ended, nothing is refused.
     let after = |e: anyhow::Error| {
         refuse(
@@ -1202,17 +1251,22 @@ fn ack(s: &Served<'_>, task: &TaskId, upto: u64) -> Result<Value> {
 /// Accept no more filings, preparations or launches for a task; the reply
 /// names the last entry the outbox published or the origin acknowledged,
 /// never a number a filing reserved without publishing, the launch record if
-/// the agent was launched, and whether a launch was dispatched. Under the
-/// task lock, which a launch holds from its dispatch mark to its record, so
-/// once sealed the pair is final. The seal is permanent: `forget` keeps it as
-/// the task's tombstone. Idempotent.
+/// the agent was launched, whether a launch was dispatched and what this
+/// host can prove of its outcome. Under the task lock, which a launch holds
+/// from its dispatch mark to its record, so once sealed the record is final;
+/// a dispatch without one may still create its terminal until its outcome
+/// is proven. The seal is permanent: `forget` keeps it as the task's
+/// tombstone. Idempotent.
 fn seal(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
     let sealed = sealed_locked(s, task)?;
+    let dispatch = dispatch_outcome(s, task)?;
     Ok(json!({
         "final_seq": sealed.final_seq,
         "started": started(s, task)?,
-        "dispatched": s.dispatched(task)?,
+        "dispatched": s.dispatched(task)?.is_some(),
+        "dispatch": dispatch.name(),
+        "pane": dispatch.pane(),
     }))
 }
 /// The task's seal, written now if it has none. The caller holds the task lock.
@@ -1228,6 +1282,35 @@ fn sealed_locked(s: &Served<'_>, task: &TaskId) -> Result<Sealed> {
     write_json(&dir.join("sealed.json"), &sealed)?;
     Ok(sealed)
 }
+/// What this host can prove of the task's launch. The launch record proves
+/// it; so does a terminal labelled for this origin and task, live or
+/// finished, which the native run named after the task created: it is
+/// recorded the first time it is seen, so the person removing it later
+/// changes nothing. With neither, a dispatch from an earlier boot ended:
+/// its native run and the core that would have created the pane are gone.
+/// Anything else is unsettled. The caller holds the task lock.
+fn dispatch_outcome(s: &Served<'_>, task: &TaskId) -> Result<Dispatch> {
+    let Some(dispatched) = s.dispatched(task)? else {
+        return Ok(Dispatch::None);
+    };
+    if s.launched(task)?.is_some() {
+        return Ok(Dispatch::Recorded);
+    }
+    let path = s.dir(task).join("outcome.json");
+    if let Some(outcome) = read_json::<Outcome>(&path)? {
+        return Ok(Dispatch::Pane(outcome.pane));
+    }
+    if let Some(term) = s.task_terms(task, true)?.into_iter().next() {
+        let pane = term.address;
+        write_json(&path, &Outcome { pane: pane.clone() })?;
+        return Ok(Dispatch::Pane(pane));
+    }
+    Ok(if dispatched.boot_id == boot_id()? {
+        Dispatch::Unsettled
+    } else {
+        Dispatch::Ended
+    })
+}
 /// The recorded launch with what was prepared for it, or null.
 fn started(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     Ok(match s.launched(task)? {
@@ -1237,22 +1320,27 @@ fn started(s: &Served<'_>, task: &TaskId) -> Result<Value> {
 }
 
 /// What the host durably recorded of a task's start, read under its lock and
-/// never changed: the launch record (as `seal` returns it), whether a launch
-/// was dispatched, and the seal. It checks neither role nor cwd.
+/// never changed but for recording a dispatch's pane: the launch record (as
+/// `seal` returns it), whether a launch was dispatched and what is proven of
+/// it, and the seal. It checks neither role nor cwd.
 fn status(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
+    let dispatch = dispatch_outcome(s, task)?;
     Ok(json!({
         "started": started(s, task)?,
-        "dispatched": s.dispatched(task)?,
+        "dispatched": s.dispatched(task)?.is_some(),
+        "dispatch": dispatch.name(),
+        "pane": dispatch.pane(),
         "sealed": s.sealed(task)?.map(|sealed| sealed.final_seq),
     }))
 }
 
 /// Remove a closed task's records once its outbox is empty (or, closed
-/// without reading, discarded) and no terminal of the task runs here any
-/// more, bound or not: a revived or replaced agent still works in the
-/// person's pane. The task is sealed first if it is not yet, and the seal
-/// stays as its tombstone, so nothing is ever prepared or launched for it again.
+/// without reading, discarded), the outcome of a dispatched launch is
+/// proven, and no terminal of the task runs here any more, bound or not: a
+/// revived or replaced agent still works in the person's pane. The task is
+/// sealed first if it is not yet, and the seal stays as its tombstone, so
+/// nothing is ever prepared or launched for it again.
 fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
     let _lock = s.lock(task)?;
     sealed_locked(s, task)?;
@@ -1262,7 +1350,16 @@ fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
             "the task still has unacknowledged reports",
         ));
     }
-    if s.task_terms(task)?.iter().any(Term::live) {
+    if let Dispatch::Unsettled = dispatch_outcome(s, task)? {
+        return Err(refuse(
+            "dispatch_unsettled",
+            format!(
+                "a launch of {} was dispatched and its outcome is not proven; its records stay until its pane appears or this host has restarted since the dispatch",
+                task.as_str()
+            ),
+        ));
+    }
+    if s.task_terms(task, false)?.iter().any(Term::live) {
         return Err(refuse("terminal_live", "a terminal of the task is still running"));
     }
     let dir = s.dir(task);

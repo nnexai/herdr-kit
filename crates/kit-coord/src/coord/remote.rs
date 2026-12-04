@@ -34,7 +34,7 @@ use super::paths::CoordPaths;
 pub use super::kinds::Incarnation as HostIncarnation;
 
 /// The host protocol version both sides must speak.
-pub const PROTOCOL: u64 = 4;
+pub const PROTOCOL: u64 = 5;
 /// Seconds one host verb may take.
 pub const EXEC_SECS: u64 = 30;
 /// The largest blob chunk a host returns.
@@ -430,6 +430,7 @@ const PASSED_ON: &[&str] = &[
     "terminal_mismatch",
     "outbox_not_empty",
     "terminal_live",
+    "dispatch_unsettled",
     "remote_tasks_remain",
     "pairing_busy",
     "invalid_request",
@@ -952,21 +953,26 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
             format!("tasks on {machine} are not closed: {}", open.join(", ")),
         ));
     }
-    let unresolved: Vec<&str> = state
+    let unresolved = state
         .tasks
         .values()
         .filter(on_machine)
-        .filter(|t| t.launch_unresolved)
-        .map(|t| t.id.as_str())
+        .filter(|t| t.launch_unresolved);
+    let (ambiguous, issued): (Vec<&Task>, Vec<&Task>) =
+        unresolved.partition(|t| t.remote_ambiguous.is_some());
+    let mut why: Vec<String> = ambiguous
+        .iter()
+        .map(|t| unproven_dispatch(t.id.as_str(), machine))
         .collect();
-    if !unresolved.is_empty() {
-        return Err(error::refused(
-            "launch_unresolved",
-            format!(
-                "a launch of {} may still run on {machine}: it was issued before the start was interrupted; reconnect {machine} so the watcher seals it, then retry",
-                unresolved.join(", ")
-            ),
+    if !issued.is_empty() {
+        let ids: Vec<&str> = issued.iter().map(|t| t.id.as_str()).collect();
+        why.push(format!(
+            "a launch of {} may still run on {machine}: it was issued before the start was interrupted; reconnect {machine} so the watcher seals it, then retry",
+            ids.join(", ")
         ));
+    }
+    if !why.is_empty() {
+        return Err(error::refused("launch_unresolved", why.join("; ")));
     }
     if !local_only {
         let lost = |why: String, origin: &str| {
@@ -1040,6 +1046,14 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         })?;
     }
     Ok(json!({ "machine": machine, "unenrolled": true }))
+}
+
+/// Why a launch of `task` dispatched on `machine` without proof of its
+/// outcome keeps it: its native run may still create the pane.
+pub fn unproven_dispatch(task: &str, machine: &str) -> String {
+    format!(
+        "the launch of {task} on {machine} was dispatched without proof of its outcome; Kit keeps it until its pane appears on {machine} (then it is recorded and retained until you end it) or {machine} has restarted; reconnect {machine} and retry"
+    )
 }
 
 #[cfg(test)]

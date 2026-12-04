@@ -273,7 +273,9 @@ pub fn board_text(state: &State, now_ms: u64, all: bool) -> String {
                 if t.remote_ambiguous.is_some() {
                     out.push_str(" [launch ambiguous: retained, never driven]");
                 }
-                if t.launch_unresolved {
+                if t.launch_unresolved && t.remote_ambiguous.is_some() {
+                    out.push_str(" [launch dispatched without proof: kept until its pane appears or the host restarts]");
+                } else if t.launch_unresolved {
                     out.push_str(" [launch unresolved: sealed once the host is reachable]");
                 }
                 if t.remote_cleanup.is_some() {

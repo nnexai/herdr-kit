@@ -836,7 +836,7 @@ waits for a request already acting and then sees what it recorded, and it
 never removes a key the person installed after the `unpair` was
 authenticated. A lock still busy after 10 s is `pairing_busy`.
 
-**Protocol 4.** Standard input carries one header line
+**Protocol 5.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`
 and then exactly `body_len` body bytes; the MAC is HMAC-SHA256 over the
 header without it. Before acting the host checks, in order: the header and
@@ -854,12 +854,12 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache and whether their program is pinned, allowed roots. An origin the host cannot authenticate is not enrolled. |
 | `prepare` | Refuses a sealed task first (`task_sealed`), prepared or not. Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`. |
 | `launch` | Under the task lock: returns a recorded launch again; refuses a dispatched launch without a record (`launch_ambiguous`), then a sealed task (`task_sealed`). Otherwise marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
-| `status` | Read-only, under the task lock: the launch record (as `seal` returns it), whether a launch was dispatched, and the seal. It checks neither role nor cwd, so what the host recorded is readable whatever it would admit now. |
+| `status` | Under the task lock: the launch record (as `seal` returns it), whether a launch was dispatched and what is proven of it (as `seal` returns it), and the seal. It changes nothing but recording a dispatch's pane the first time it sees it, and checks neither role nor cwd, so what the host recorded is readable whatever it would admit now. |
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. A blob that is missing, not a regular file, or reached through a symlink is `blob_unavailable`; it is never read through a link. |
-| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count), the launch record when the agent was launched, and whether a launch was dispatched. Both are read under the task lock, which a launch holds from its dispatch mark to its record, so they are final once sealed. |
-| `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded) and no terminal on the host labelled for this origin and task still runs: the bound agent, one a Herdr restart revived or replaced, or one never bound (`terminal_live` otherwise). The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
+| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count), the launch record when the agent was launched, whether a launch was dispatched, and `dispatch` with `pane`: what the host can prove of that launch (`none`, `recorded`, `pane` with the terminal a dispatch without a record created, `ended`, or `unsettled`; see Unresolved launches). The launch record is read under the task lock, which a launch holds from its dispatch mark to its record, so it is final once sealed. |
+| `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded), the outcome of a dispatched launch is proven (`dispatch_unsettled` otherwise), and no terminal on the host labelled for this origin and task still runs: the bound agent, one a Herdr restart revived or replaced, or one never bound (`terminal_live` otherwise). The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
 | `unpair` | Deletes the origin's key once no task of it holds more than its tombstone; tombstones stay, so a later pairing of the same origin still honours them. The origin then forgets the machine. |
 
 A remote agent's *incarnation* is its local terminal, pid, terminal creation
@@ -1011,18 +1011,34 @@ records that already exist stay as described; nothing ends a remote pane.
 
 **Unresolved launches.** Once the host has prepared a task, its launch may
 be on its way, and the task shows `launch unresolved` until something the
-host decided settles it: the recorded start, an ambiguous launch, a close
-that sealed the host, or the seal the watcher makes when it cleans up after
-a close that could not seal (`--discard-unread` while unreachable). Such a
-close still retires the task and reports `launch_unresolved` in its reply.
-When the host is reachable again the watcher seals the task first: a launch
-that ran is recorded as the task's tab (`task.launch_settled` names its
-pane), which stays until the person ends the pane, and with no launch
-nothing ever starts for it. Unenrolment, also with `--local-only`, is
-refused (`launch_unresolved`) while a task on the machine has an
-unresolved launch, because the enrolment is the only way left to seal it.
-The person reconnects the machine, lets the watcher settle the launch, ends
-any retained pane, and retries.
+host decided settles it: the recorded start, a close that sealed the host
+and showed no dispatch, or the seal the watcher makes when it cleans up
+after a close. A close that could not seal (`--discard-unread` while
+unreachable) still retires the task and reports `launch_unresolved` in its
+reply. A dispatch the host marked only proves that no second launch can
+dispatch: the host's native `hc run`, or the command it already handed to
+the Herdr core, may still create the pane. Its outcome is settled only by
+evidence on the host: the launch record; a terminal there labelled for
+this origin and task, live or finished (the native run creates exactly
+one, named after the task; the host records it the first time it sees it,
+so removing the finished pane later changes nothing); a seal showing no
+dispatch; or a host restart since the dispatch with no such terminal
+(Herdr restores only terminals it had already created). An empty listing
+at one instant, a transport timeout or a seal alone proves nothing. Until
+then the task is also `launch ambiguous`, the Board shows `launch
+dispatched without proof: kept until its pane appears or the host
+restarts`, the host keeps its records (`forget` is refused
+`dispatch_unsettled`, so the host is not unpaired either), and every
+watcher pass seals again. Once the host proves the outcome, a launch that
+ran or the pane the dispatch created is recorded as the task's tab
+(`task.launch_settled` names its pane), which stays until the person ends
+the pane; a host restarted since the dispatch without such a pane, or no
+dispatch at all, means nothing ever starts for it. Unenrolment, also with
+`--local-only`, is refused (`launch_unresolved`) while a task on the
+machine has an unresolved launch, because the enrolment is the only way
+left to seal it. The person reconnects the machine and either waits for
+the pane (Kit records it; they end it when done) or restarts the host,
+then retries.
 
 **Release.** Release never ends a remote delegate's pane. Ending or parking
 the last pane of a Space makes Herdr close that Space, Herdr has no

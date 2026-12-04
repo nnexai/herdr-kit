@@ -82,6 +82,11 @@ struct World {
     fg_foreign: bool,
     /// Runs right after host B's hc started a terminal.
     after_run: Option<Box<dyn Fn() + Send>>,
+    /// Host B's native `hc run` child is killed before it answers: the run
+    /// is handed to the core, which creates its terminal only later.
+    deferred_run: bool,
+    /// The run the core has not finished yet.
+    pending_run: Option<RunSpec>,
     /// An exec of one verb that waits on its gate.
     hold: Option<Hold>,
     /// Further names `hc machine ls` reports for core B. Real Herdr forbids
@@ -122,35 +127,12 @@ impl Hc for HostHc {
         {
             return Err(hc_error("name_taken"));
         }
-        w.next += 1;
-        let local = format!("t{}", w.next);
         w.host_calls.push(format!("run {}", spec.name));
-        let labels: BTreeMap<_, _> = spec.labels.iter().cloned().collect();
-        let program = Path::new(&spec.argv[0])
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        if let Some(at) = spec.argv.iter().position(|a| a == "--session-dir") {
-            let dir = Path::new(&spec.argv[at + 1]);
-            std::fs::write(dir.join(format!("2026-01-01_sess-{local}.jsonl")), "{}\n").unwrap();
+        if w.deferred_run {
+            w.pending_run = Some(spec.clone());
+            anyhow::bail!("the native hc run was killed before it answered");
         }
-        let pid = w.pid;
-        let mut term = term_json(&local, json!(labels), pid, 5000 + u64::from(w.next), &program);
-        term.cwd = spec.cwd.to_string_lossy().into_owned();
-        term.name = Some(spec.name.clone());
-        w.terms.insert(local.clone(), term.clone());
-        let space = format!("{MACHINE}/{}", labels["herdr.space"]);
-        if let Some(s) = w.spaces.iter_mut().find(|s| s.id == space) {
-            s.tabs.push(AppTab {
-                id: format!("{MACHINE}/tab-{local}"),
-                name: "tab".into(),
-                terminals: vec![AppTerm {
-                    terminal: format!("{MACHINE}/{local}"),
-                    pane: "p".into(),
-                }],
-            });
-        }
+        let term = create_term(&mut w, spec);
         if let Some(after) = &w.after_run {
             after();
         }
@@ -225,6 +207,38 @@ impl Hc for HostHc {
             name: Some(MACHINE.into()),
         })
     }
+}
+/// The terminal host B's core creates for `spec`, shown in its space.
+fn create_term(w: &mut World, spec: &RunSpec) -> Term {
+    w.next += 1;
+    let local = format!("t{}", w.next);
+    let labels: BTreeMap<_, _> = spec.labels.iter().cloned().collect();
+    let program = Path::new(&spec.argv[0])
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    if let Some(at) = spec.argv.iter().position(|a| a == "--session-dir") {
+        let dir = Path::new(&spec.argv[at + 1]);
+        std::fs::write(dir.join(format!("2026-01-01_sess-{local}.jsonl")), "{}\n").unwrap();
+    }
+    let pid = w.pid;
+    let mut term = term_json(&local, json!(labels), pid, 5000 + u64::from(w.next), &program);
+    term.cwd = spec.cwd.to_string_lossy().into_owned();
+    term.name = Some(spec.name.clone());
+    w.terms.insert(local.clone(), term.clone());
+    let space = format!("{MACHINE}/{}", labels["herdr.space"]);
+    if let Some(s) = w.spaces.iter_mut().find(|s| s.id == space) {
+        s.tabs.push(AppTab {
+            id: format!("{MACHINE}/tab-{local}"),
+            name: "tab".into(),
+            terminals: vec![AppTerm {
+                terminal: format!("{MACHINE}/{local}"),
+                pane: "p".into(),
+            }],
+        });
+    }
+    term
 }
 
 /// Waits until `gate` is released, for at most 40 s.
@@ -614,6 +628,8 @@ impl Env {
             fg_pending: 0,
             fg_foreign: false,
             after_run: None,
+            deferred_run: false,
+            pending_run: None,
             pid: std::process::id(),
         };
         Env {
@@ -761,6 +777,12 @@ impl Env {
     /// The agent's process ends on host B.
     fn finish(&self, local: &str) {
         self.w().terms.get_mut(local).unwrap().state = "finished".into();
+    }
+    /// Host B's core finishes the deferred native run: its terminal appears.
+    fn appear(&self) {
+        let mut w = self.w();
+        let spec = w.pending_run.take().expect("a deferred run");
+        create_term(&mut w, &spec);
     }
     /// Host B's core restarts and `--keep` revives the terminal: same address,
     /// creation time and labels, another process.
@@ -3011,8 +3033,13 @@ fn nonces_seen(env: &Env) -> usize {
 /// The orphaned launch is accepted by host B (authenticated, waiting on the
 /// task's lock, not dispatched), the link drops, the person closes the task
 /// discarding what the host holds, `meanwhile` runs, and only then does the
-/// host get to the launch: it starts the agent.
-fn close_over_an_accepted_launch(env: &Env, ctx: &Ctx, task: &TaskId, meanwhile: impl FnOnce()) {
+/// host get to the launch: it runs the agent once. Returns its answer.
+fn close_over_an_accepted_launch(
+    env: &Env,
+    ctx: &Ctx,
+    task: &TaskId,
+    meanwhile: impl FnOnce(),
+) -> Result<Value> {
     let busy = host_task_lock(env, task);
     std::thread::scope(|scope| {
         let before = nonces_seen(env);
@@ -3024,9 +3051,10 @@ fn close_over_an_accepted_launch(env: &Env, ctx: &Ctx, task: &TaskId, meanwhile:
         meanwhile();
         assert_eq!(env.runs(), 0);
         drop(busy);
-        orphan.join().unwrap().unwrap();
-    });
-    assert_eq!(env.runs(), 1);
+        let answer = orphan.join().unwrap();
+        assert_eq!(env.runs(), 1);
+        answer
+    })
 }
 /// The task's tabs: name, owned, released.
 fn task_tabs(ctx: &Ctx, task: &TaskId) -> Vec<(String, bool, bool)> {
@@ -3064,7 +3092,8 @@ fn an_accepted_launch_keeps_its_owner_through_offline_close_and_unenrolment() {
         assert_eq!(std::fs::read(&map).unwrap(), listed);
         assert!(remote::origin_key_path(&ctx.paths, MACHINE).exists());
         assert!(remote::host_key_path(&env.host().paths, ORIGIN).exists());
-    });
+    })
+    .unwrap();
     env.w().machine_state = "connected".into();
     env.later(130_000);
     let mut core = Core::new("development".into(), 0);
@@ -3143,7 +3172,7 @@ fn every_durable_prefix_of_a_launch_settlement_completes_it() {
     let env = Env::new();
     let ctx = env.origin();
     let task = start_losing_launch(&env, &ctx);
-    close_over_an_accepted_launch(&env, &ctx, &task, || {});
+    close_over_an_accepted_launch(&env, &ctx, &task, || {}).unwrap();
     env.w().machine_state = "connected".into();
     let tab = address("t1");
     let journal_count = |kind: &str| {
@@ -3752,4 +3781,205 @@ fn an_interrupted_send_becomes_unconfirmed_and_is_never_resent() {
     assert_eq!(t.blocked.unwrap().text, "red or blue?");
     assert!(kinds_of(&ctx, "task.sent").is_empty());
     assert!(env.w().sends.is_empty());
+}
+
+/// A start whose native `hc run` host B handed to its core, its child killed
+/// before it answered: `launch_ambiguous` with a dispatch mark but neither a
+/// launch record nor a pane yet. The person then closes the task, connected.
+fn start_with_deferred_run(env: &Env, ctx: &Ctx) -> (WsId, TaskId) {
+    let ws = env.ws(ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().deferred_run = true;
+    let err = place::task_start(ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "launch_ambiguous", "{err:#}");
+    assert!(env.host_dir(&task).join("dispatched.json").is_file());
+    assert!(!env.host_dir(&task).join("launch.json").exists());
+    place::task_close(ctx, &person(), &task, "not needed", None, false).unwrap();
+    (ws, task)
+}
+/// Watcher passes while the dispatch's outcome is unproven: the launch stays
+/// unresolved, ambiguous and owned by the pending cleanup, and nothing is
+/// recorded as its tab.
+fn retained_unsettled(env: &Env, ctx: &Ctx, core: &mut Core, task: &TaskId) {
+    for _ in 0..2 {
+        env.later(130_000);
+        env.watch(ctx, core);
+    }
+    let t = task_of(ctx, task);
+    assert!(t.launch_unresolved);
+    assert!(t.remote_ambiguous.is_some());
+    assert!(t.remote_cleanup.is_some());
+    assert!(env.host_dir(task).join("dispatched.json").is_file());
+    assert!(task_tabs(ctx, task).is_empty());
+}
+
+/// t15 blocker 1: a dispatch whose native run has not created its pane yet
+/// keeps its owner: the host does not forget it or unpair, the origin does
+/// not unenrol, nothing dispatches again, and the Board says why. Once the
+/// pane appears it is the task's owned tab, retained until the person ends it.
+#[test]
+fn a_native_dispatch_without_a_pane_keeps_its_owner_until_the_pane_appears() {
+    let actor = person().actor();
+    let env = Env::new();
+    let ctx = env.origin();
+    let (ws, task) = start_with_deferred_run(&env, &ctx);
+    let mut core = Core::new("development".into(), 0);
+    retained_unsettled(&env, &ctx, &mut core, &task);
+    let pinned = env.pinned(&ctx);
+    let err = pinned.call("forget", &remote::task_arg(task.as_str()), None).unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("dispatch_unsettled"), "{err:#}");
+    assert!(env.host_dir(&task).join("dispatched.json").is_file());
+    assert_eq!(code(&host::unpair(&env.host(), ORIGIN).unwrap_err()), "remote_tasks_remain");
+    for local_only in [false, true] {
+        let err = remote::unenroll(&ctx, &actor, MACHINE, local_only).unwrap_err();
+        assert_eq!(code(&err), "launch_unresolved", "{err:#}");
+        let message = format!("{err:#}");
+        assert!(message.contains("dispatched without proof of its outcome"), "{message}");
+    }
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    let board = super::views::board(&state, None, NOW, false);
+    let shown = board["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == json!(ws))
+        .unwrap()["tasks"][0]
+        .clone();
+    assert_eq!(shown["launch_unresolved"], true, "{shown}");
+    assert!(shown["remote_ambiguous"].is_string(), "{shown}");
+    let text = super::views::board_text(&state, NOW, false);
+    assert!(
+        text.contains(" [launch dispatched without proof: kept until its pane appears or the host restarts]"),
+        "{text}"
+    );
+    assert!(!text.contains("[launch unresolved"), "{text}");
+    let err = pinned.call("launch", &remote::task_arg(task.as_str()), None).unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("launch_ambiguous"), "{err:#}");
+    assert_eq!(env.runs(), 1);
+    // Host B's core creates the pane late.
+    env.appear();
+    env.later(130_000);
+    env.watch(&ctx, &mut core);
+    let tab = address("t1");
+    assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)]);
+    let settled = kinds_of(&ctx, "task.launch_settled");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].data["terminal"], json!(tab));
+    let t = task_of(&ctx, &task);
+    assert!(!t.launch_unresolved);
+    assert!(t.remote_cleanup.is_some());
+    // The person ends the pane.
+    env.finish("t1");
+    env.watch(&ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    assert_eq!(task_tabs(&ctx, &task), [(tab, true, true)]);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+    assert_eq!(env.runs(), 1);
+    no_kill_or_rm(&env);
+}
+
+/// t15 blocker 1: host B restarted since the dispatch and no pane of the
+/// task exists: the native run and the core that would have created it are
+/// gone, so nothing ran.
+#[test]
+fn a_dispatch_before_a_host_restart_without_a_pane_settles_as_none() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = start_with_deferred_run(&env, &ctx);
+    let mut core = Core::new("development".into(), 0);
+    retained_unsettled(&env, &ctx, &mut core, &task);
+    // The dispatch was made in an earlier boot of host B.
+    let path = env.host_dir(&task).join("dispatched.json");
+    let mut dispatched: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    dispatched["boot_id"] = json!("an earlier boot");
+    std::fs::write(&path, dispatched.to_string()).unwrap();
+    env.w().pending_run = None;
+    env.later(130_000);
+    env.watch(&ctx, &mut core);
+    let settled = kinds_of(&ctx, "task.launch_settled");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].data["terminal"], Value::Null);
+    let t = task_of(&ctx, &task);
+    assert!(!t.launch_unresolved);
+    assert!(t.remote_cleanup.is_none());
+    assert!(env.tombstone_only(&task));
+    assert!(task_tabs(&ctx, &task).is_empty());
+    remote::unenroll(&ctx, &person().actor(), MACHINE, false).unwrap();
+    assert!(!env.w().terms.contains_key("t1"));
+    assert_eq!(env.runs(), 1);
+    no_kill_or_rm(&env);
+}
+
+/// t15 blocker 1: the host records the pane it saw, so a pane the person
+/// ended and removed before the next pass still settles the dispatch.
+#[test]
+fn a_removed_finished_pane_still_settles_its_dispatch() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = start_with_deferred_run(&env, &ctx);
+    let mut core = Core::new("development".into(), 0);
+    retained_unsettled(&env, &ctx, &mut core, &task);
+    env.appear();
+    env.later(130_000);
+    env.watch(&ctx, &mut core);
+    let tab = address("t1");
+    assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)]);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    // The person ends the pane and removes it from Herdr.
+    env.finish("t1");
+    env.w().terms.remove("t1");
+    env.later(130_000);
+    env.watch(&ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    assert_eq!(task_tabs(&ctx, &task), [(tab, true, true)]);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert_eq!(env.runs(), 1);
+    no_kill_or_rm(&env);
+}
+
+/// t15 blocker 1: whatever durable prefix of the pass that records the late
+/// pane, and of the cleanup after the person ended it, a crash left, the
+/// retry completes them.
+#[test]
+fn every_durable_prefix_of_a_late_pane_settlement_completes_it() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = start_with_deferred_run(&env, &ctx);
+    let mut core = Core::new("development".into(), 0);
+    retained_unsettled(&env, &ctx, &mut core, &task);
+    env.appear();
+    let tab = address("t1");
+    let common = |at: &str| {
+        let state = ctx.journal().unwrap().read_state().unwrap();
+        assert!(state.anomalies.is_empty(), "{at}: {:?}", state.anomalies);
+        assert!(!state.tasks[&task].launch_unresolved, "{at}");
+        let created = kinds_of(&ctx, "res.created");
+        assert_eq!(created.iter().filter(|e| e.data["name"] == json!(tab)).count(), 1, "{at}");
+        let settled = kinds_of(&ctx, "task.launch_settled");
+        assert_eq!(settled.len(), 1, "{at}");
+        assert_eq!(settled[0].data["terminal"], json!(tab), "{at}");
+        no_kill_or_rm(&env);
+        assert_eq!(env.runs(), 1, "{at}");
+    };
+    // The pass that sees the pane; the agent still runs.
+    let before = journal_files(&ctx);
+    env.watch(&ctx, &mut core);
+    let kinds = every_durable_prefix(&env, &ctx, &before, |at| {
+        common(at);
+        assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)], "{at}");
+        assert!(task_of(&ctx, &task).remote_cleanup.is_some(), "{at}");
+    });
+    assert_eq!(kinds, ["res.created", "task.launch_settled"]);
+    // The person ends the pane; the cleanup follows.
+    env.finish("t1");
+    let before = journal_files(&ctx);
+    env.watch(&ctx, &mut core);
+    let kinds = every_durable_prefix(&env, &ctx, &before, |at| {
+        common(at);
+        assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, true)], "{at}");
+        assert!(task_of(&ctx, &task).remote_cleanup.is_none(), "{at}");
+        assert!(env.tombstone_only(&task), "{at}");
+    });
+    assert!(kinds.iter().any(|k| k == "task.remote_cleanup"), "{kinds:?}");
 }

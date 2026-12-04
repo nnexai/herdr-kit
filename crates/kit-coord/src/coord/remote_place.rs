@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use kit_core::usage::resolve::RoleUsageStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -248,12 +248,16 @@ struct Started {
     prepared: Prepared,
     launch: Launched,
 }
-/// The host's `seal` reply: final once sealed.
+/// The host's `seal` reply: final once sealed, but for a launch dispatched
+/// without a record, whose outcome (`dispatch`, with the `pane` it created)
+/// the host proves only later.
 #[derive(Deserialize)]
 struct SealReply {
     final_seq: u64,
     started: Option<Started>,
     dispatched: bool,
+    dispatch: String,
+    pane: Option<String>,
 }
 
 /// Why a start whose launch was dispatched without a recorded outcome is ambiguous.
@@ -1093,14 +1097,20 @@ pub fn task_close(
 /// Remove a closed remote task's host records once its host is reachable
 /// and its agent no longer runs; a task closed without reading discards
 /// what is left. A launch the task's close left unresolved is settled
-/// first. The host keeps the task's seal as its tombstone. Then, from
-/// fresh state, its tab is released (what remains of the pane is the
-/// person's) and only after that the cleanup recorded: any durable prefix
-/// keeps it pending, and the retry appends only what is missing.
+/// first, and while its host cannot prove its outcome nothing is removed.
+/// The host keeps the task's seal as its tombstone. Then, from fresh state,
+/// its tab is released (what remains of the pane is the person's) and only
+/// after that the cleanup recorded: any durable prefix keeps it pending,
+/// and the retry appends only what is missing.
 pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
     let j = Journal::with_context(paths, super::new_op()?, None)?;
-    if t.launch_unresolved {
-        settle_launch(&j, host, t, now)?;
+    if t.launch_unresolved && !settle_launch(&j, host, t, now)? {
+        eprintln!(
+            "watch cleanup {}: {} has not proven the outcome of its dispatched launch; kept until its pane appears or the host restarts",
+            t.id.as_str(),
+            host.machine
+        );
+        return Ok(());
     }
     let mut args = remote::task_arg(t.id.as_str());
     if t.remote_close.as_ref().is_some_and(|c| c.discard_unread) {
@@ -1130,48 +1140,74 @@ pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64)
     Ok(())
 }
 
-/// Settle a launch issued before the task's start was interrupted, which a
-/// close without a seal left unresolved: only the host's seal decides, and
-/// it refuses every later launch. A launch it names becomes the task's owned
-/// tab, retained until the person ends the pane; a launch dispatched without
-/// a record is ambiguous; with neither nothing ran. Appended from fresh state
-/// with the settling line last, so a retry after any durable prefix seals
-/// again and appends only what is missing.
-fn settle_launch(j: &Journal, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
+/// Settle a launch issued before the task's start was interrupted, or
+/// dispatched without a record: only the host's seal decides, and it refuses
+/// every later launch. A launch it names, or the pane a dispatch created,
+/// becomes the task's owned tab, retained until the person ends the pane; a
+/// dispatch the host restarted after without a pane, or no dispatch, ran
+/// nothing. A dispatch whose outcome the host cannot prove yet is recorded
+/// as ambiguous and stays unresolved: returns `false`. Appended from fresh
+/// state with the settling line last, so a retry after any durable prefix
+/// seals again and appends only what is missing.
+fn settle_launch(j: &Journal, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<bool> {
     let sealed: SealReply = host.call_as("seal", &remote::task_arg(t.id.as_str()), None)?;
     let mut l = j.lock()?;
     let state = l.state();
-    if !state.tasks.get(&t.id).is_some_and(|t| t.launch_unresolved) {
-        return Ok(());
-    }
+    let Some(fresh) = state.tasks.get(&t.id).filter(|t| t.launch_unresolved) else {
+        return Ok(true);
+    };
     let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
     let (machine, task) = (&host.machine, t.id.as_str());
     let mut items = Vec::new();
-    if let Some(started) = &sealed.started {
-        let address = host.address(&started.launch.incarnation.terminal);
-        if !state
+    let ambiguous = fresh.remote_ambiguous.is_none().then(|| {
+        entry(Kind::TaskRemoteAmbiguous {
+            reason: unrecorded_dispatch(host, &t.id),
+        })
+    });
+    let tab = |address: &str| {
+        let recorded = state
             .resources
             .iter()
-            .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released)
-        {
-            items.push(entry(Kind::ResCreated(ResourceRef::new(ResType::Tab, address.clone()))));
+            .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released);
+        (!recorded).then(|| entry(Kind::ResCreated(ResourceRef::new(ResType::Tab, address))))
+    };
+    let settled = |terminal: Option<String>, summary: String| {
+        entry(Kind::TaskLaunchSettled { terminal, summary })
+    };
+    match (&sealed.started, sealed.dispatch.as_str(), &sealed.pane) {
+        (Some(started), ..) => {
+            let address = host.address(&started.launch.incarnation.terminal);
+            items.extend(tab(&address));
+            items.push(settled(
+                Some(address),
+                format!(
+                    "{machine} launched {task} before its seal; the pane is retained until the person ends it"
+                ),
+            ));
         }
-        items.push(entry(Kind::TaskLaunchSettled {
-            terminal: Some(address),
-            summary: format!(
-                "{machine} launched {task} before its seal; the pane is retained until the person ends it"
-            ),
-        }));
-    } else if sealed.dispatched {
-        items.push(entry(Kind::TaskRemoteAmbiguous {
-            reason: unrecorded_dispatch(host, &t.id),
-        }));
-    } else {
-        items.push(entry(Kind::TaskLaunchSettled {
-            terminal: None,
-            summary: format!("{machine} sealed {task}; no launch ran"),
-        }));
+        (None, "pane", Some(pane)) => {
+            let address = host.address(pane);
+            items.extend(ambiguous);
+            items.extend(tab(&address));
+            items.push(settled(
+                Some(address),
+                format!(
+                    "{machine} started a pane for {task} after an unproven dispatch; it is retained until the person ends it"
+                ),
+            ));
+        }
+        (None, "ended", _) => items.push(settled(
+            None,
+            format!("{machine} restarted since the dispatch of {task}; no pane appeared"),
+        )),
+        (None, "none", _) => items.push(settled(None, format!("{machine} sealed {task}; no launch ran"))),
+        (None, "unsettled", _) => {
+            items.extend(ambiguous);
+            l.append(&Actor::Watcher, now(), items)?;
+            return Ok(false);
+        }
+        (None, other, _) => bail!("{machine} answered an unknown dispatch outcome {other} for {task}"),
     }
     l.append(&Actor::Watcher, now(), items)?;
-    Ok(())
+    Ok(true)
 }
