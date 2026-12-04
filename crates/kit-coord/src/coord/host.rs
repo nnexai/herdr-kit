@@ -742,6 +742,10 @@ fn prepare(
         }
         return prepare_reply(s, &p, &role);
     }
+    // A task closed before it was prepared stays closed: its seal is a tombstone.
+    if s.sealed(task)?.is_some() {
+        return Err(refuse("task_sealed", "the task was closed"));
+    }
     ensure_dir_private(&dir)?;
     let session = match role.session {
         SessionMode::Dir => {
@@ -805,21 +809,26 @@ fn prepare(
     prepare_reply(s, &p, &role)
 }
 
-fn prepare_reply(s: &Served<'_>, p: &Prepared, role: &Role) -> Result<Value> {
-    let ctx = s.ctx;
-    let (resolved, usage) = host_usage(ctx, role);
-    Ok(json!({
+/// What the origin records of a prepared task once its agent started.
+fn start_reply(s: &Served<'_>, p: &Prepared) -> Value {
+    json!({
         "cwd": p.cwd,
         "checkout": p.checkout,
         "exe": p.exe,
         "result": s.dir(&p.task).join("result.md"),
-        "cli": ctx.cli(),
+        "cli": s.ctx.cli(),
         "session": p.session,
-        "model": role.effective_model().or_else(|| role::model_of(&p.argv)),
-        "effort": role.effective_effort().or_else(|| role::effort_of(&p.argv)),
-        "resolved_model": resolved,
-        "usage": usage,
-    }))
+    })
+}
+
+fn prepare_reply(s: &Served<'_>, p: &Prepared, role: &Role) -> Result<Value> {
+    let (resolved, usage) = host_usage(s.ctx, role);
+    let mut reply = start_reply(s, p);
+    reply["model"] = json!(role.effective_model().or_else(|| role::model_of(&p.argv)));
+    reply["effort"] = json!(role.effective_effort().or_else(|| role::effort_of(&p.argv)));
+    reply["resolved_model"] = json!(resolved);
+    reply["usage"] = usage;
+    Ok(reply)
 }
 
 /// How long launch waits for a just-started terminal's program to become its
@@ -1147,23 +1156,30 @@ fn ack(s: &Served<'_>, task: &TaskId, upto: u64) -> Result<Value> {
     Ok(json!({ "acked": upto, "removed": removed }))
 }
 
-/// Accept no more filings for a task; the reply names the last entry the
-/// outbox published or the origin acknowledged, never a number a filing
-/// reserved without publishing. Idempotent.
+/// Accept no more filings, preparations or launches for a task; the reply
+/// names the last entry the outbox published or the origin acknowledged,
+/// never a number a filing reserved without publishing, and the launch
+/// record if the agent was launched. A task never prepared keeps the seal as
+/// its tombstone. Idempotent.
 fn seal(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
-    s.prepared(task)?;
+    let dir = s.dir(task);
     let sealed = match s.sealed(task)? {
         Some(sealed) => sealed,
         None => {
+            ensure_dir_private(&dir)?;
             let sealed = Sealed {
                 final_seq: s.published_through(task)?,
             };
-            write_json(&s.dir(task).join("sealed.json"), &sealed)?;
+            write_json(&dir.join("sealed.json"), &sealed)?;
             sealed
         }
     };
-    Ok(json!({ "final_seq": sealed.final_seq }))
+    let started = match s.launched(task)? {
+        Some(launch) => json!({ "prepared": start_reply(s, &s.prepared(task)?), "launch": launch }),
+        None => Value::Null,
+    };
+    Ok(json!({ "final_seq": sealed.final_seq, "started": started }))
 }
 
 /// Remove a task's records once its outbox is empty (or, for a sealed task

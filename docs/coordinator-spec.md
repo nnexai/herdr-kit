@@ -772,13 +772,13 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | Verb | Effect |
 |---|---|
 | `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache and whether their program is pinned, allowed roots. An origin the host cannot authenticate is not enrolled. |
-| `prepare` | Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`. |
+| `prepare` | Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`, and a sealed task is never newly prepared (`task_sealed`). |
 | `launch` | Under the task lock: marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. A recorded launch is only returned again. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
 | `kill` | Ends and removes only a `bound` or `finished` agent; `replaced` is `incarnation_mismatch`. |
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. |
-| `seal` | Accepts no more filings for the task (`task_sealed`) and returns the last entry it published or the origin acknowledged; a number an interrupted filing reserved but never published does not count. |
+| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared (the seal stays as its tombstone). Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
 | `forget` | Removes the task's host records once its outbox is empty (or, sealed, discarded) and its agent no longer runs. |
 
 A remote agent's *incarnation* is its local terminal, pid, terminal creation
@@ -865,12 +865,18 @@ succeeded. A certain failure is `task.send_failed`; an outcome that may or
 may not have reached the agent is `task.send_unconfirmed` with attention.
 Neither closes a question or blocked episode.
 
-**Close.** Closing a remote task seals its host outbox, drains everything the
-host published under the drain lock (gaps an interrupted filing left are
-skipped), and only then journals `task.closed` with `remote.final_seq`. An
-unreachable host is refused (`remote_unreachable`) unless the person passes
-`--discard-unread`; that decision is journaled, and the host's seal and
-removal are retried until it is reachable.
+**Close.** Closing a remote task takes the drain lock and seals the host,
+which fences any start still in flight: a later `prepare` or `launch` is
+refused, and the starter abandons its intent. When the seal returns a launch
+the origin has not recorded yet, close records that agent as the task's
+first, so it is owned and released like any other. It then drains everything
+the host published (gaps an interrupted filing left are skipped) and only
+then journals `task.closed` with `remote.final_seq`; an ordinary close
+succeeds only when everything through that sequence arrived. A starter that
+finishes after the close appends nothing. An unreachable host is refused
+(`remote_unreachable`) unless the person passes `--discard-unread`; that
+decision is journaled, and the host's seal and removal are retried until it
+is reachable.
 
 **Release.** A remote tab is released only when its host is connected and
 pinned, the app shows this terminal in the recorded tab of the recorded

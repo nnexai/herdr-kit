@@ -14,7 +14,7 @@ use super::adapter::{AppSnapshot, Term, error_kind};
 use super::caller::Caller;
 use super::host::Launched;
 use super::ids::{TaskId, WsId};
-use super::journal::Journal;
+use super::journal::{Journal, Locked};
 use super::kinds::{
     Actor, AttentionState, Checkout, Kind, Rejected, RemoteClose, RemotePlacement, RemoteStart,
     ResType, ResourceRef, SendVia, SessionRef, TaskOutcome,
@@ -206,41 +206,85 @@ fn prepare(
     )
 }
 
-/// The entries that record a launched agent as the task's, in one append.
-fn started_entries(
+/// A launched agent with what its host prepared for it.
+#[derive(Deserialize)]
+struct Started {
+    prepared: Prepared,
+    launch: Launched,
+}
+/// The host's `seal` reply.
+#[derive(Deserialize)]
+struct SealReply {
+    final_seq: u64,
+    started: Option<Started>,
+}
+
+/// Record a launched agent as the task's in one append under the journal
+/// lock: `res.created` for its tab, `task.started` with the immutable
+/// binding, and `task.dormant` when a host restart already replaced it.
+/// Nothing is appended once the start is recorded (its remote intent is
+/// consumed) or the task is closed. Returns whether it recorded.
+fn record_start(
+    lock: &mut Locked<'_>,
+    actor: &Actor,
+    now: u64,
     host: &Host,
-    ws: &WsId,
     task: &TaskId,
-    space: &str,
-    title: &str,
-    prepared: &Prepared,
-    launched: &Launched,
-) -> Vec<(Option<WsId>, Option<TaskId>, Kind)> {
+    started: &Started,
+    replaced: bool,
+) -> Result<bool> {
+    let state = lock.state();
+    let Some(t) = state.tasks.get(task).filter(|t| t.state != TaskState::Closed) else {
+        return Ok(false);
+    };
+    let Some(intent) = state
+        .intents
+        .values()
+        .find(|i| i.task.as_ref() == Some(task) && i.r.remote.is_some())
+    else {
+        return Ok(false);
+    };
+    let ws = t.ws.clone();
+    let space = intent.r.space.clone().context("remote intent has no space")?;
+    let (prepared, launched) = (&started.prepared, &started.launch);
     let entry = |kind: Kind| (Some(ws.clone()), Some(task.clone()), kind);
     let address = host.address(&launched.incarnation.terminal);
-    let mut tab = ResourceRef::new(ResType::Tab, address.clone());
-    tab.space = Some(space.to_owned());
-    vec![
-        entry(Kind::ResCreated(tab)),
-        entry(Kind::TaskStarted {
-            terminal: address,
-            tab: None,
-            tab_name: title.to_owned(),
-            space: space.to_owned(),
-            cwd: prepared.cwd.clone(),
-            pid: Some(launched.incarnation.pid),
-            created_ms: launched.incarnation.created_ms,
-            session: prepared.session.clone(),
-            resumed: false,
-            remote: Some(RemoteStart {
-                core_id: host.core_id.clone(),
-                incarnation: launched.incarnation.clone(),
-                cli: prepared.cli.clone(),
-                result: prepared.result.clone(),
-                exe: launched.exe.clone(),
-            }),
+    let mut entries = Vec::new();
+    // A crash between the two lines of a start left the tab recorded already.
+    if !state
+        .resources
+        .iter()
+        .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released)
+    {
+        let mut tab = ResourceRef::new(ResType::Tab, address.clone());
+        tab.space = Some(space.clone());
+        entries.push(entry(Kind::ResCreated(tab)));
+    }
+    entries.push(entry(Kind::TaskStarted {
+        terminal: address,
+        tab: None,
+        tab_name: t.title.clone(),
+        space,
+        cwd: prepared.cwd.clone(),
+        pid: Some(launched.incarnation.pid),
+        created_ms: launched.incarnation.created_ms,
+        session: prepared.session.clone(),
+        resumed: false,
+        remote: Some(RemoteStart {
+            core_id: host.core_id.clone(),
+            incarnation: launched.incarnation.clone(),
+            cli: prepared.cli.clone(),
+            result: prepared.result.clone(),
+            exe: launched.exe.clone(),
         }),
-    ]
+    }));
+    if replaced {
+        entries.push(entry(Kind::TaskDormant {
+            reason: "replaced_after_restart".into(),
+        }));
+    }
+    lock.append(actor, now, entries)?;
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,15 +487,30 @@ pub fn task_start(
         }
         Err(e) => return Err(unsettled(e)),
     };
-    j.lock()?.append(
-        &c.actor(),
-        ctx.now(),
-        started_entries(&host, &ws, &id, &space, &title, &prepared, &launched),
-    )?;
-    let address = host.address(&launched.incarnation.terminal);
-    let app_address = format!("{}/{}", host.machine, launched.incarnation.terminal);
+    let started = Started {
+        prepared,
+        launch: launched,
+    };
+    // A close that sealed the host meanwhile recorded this agent itself.
+    {
+        let mut l = j.lock()?;
+        if !record_start(&mut l, &c.actor(), ctx.now(), &host, &id, &started, false)?
+            && l.state()
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.state == TaskState::Closed)
+        {
+            return Err(refuse(
+                "task_closed",
+                format!("{} was closed while it started", id.as_str()),
+            ));
+        }
+    }
+    let terminal = &started.launch.incarnation.terminal;
+    let address = host.address(terminal);
+    let app_address = format!("{}/{}", host.machine, terminal);
     let tab = own_tab(ctx, &space, &app_address, &title);
-    let session = session(&host, &id, prepared.session.clone(), 10_000);
+    let session = session(&host, &id, started.prepared.session.clone(), 10_000);
     j.lock()?.append(
         &c.actor(),
         ctx.now(),
@@ -483,12 +542,7 @@ pub fn recover_intent(
     intent: &Intent,
     now: &dyn Fn() -> u64,
 ) -> Result<()> {
-    let (Some(task), Some(ws), Some(p), Some(space)) = (
-        &intent.task,
-        &intent.ws,
-        &intent.r.remote,
-        intent.r.space.as_deref(),
-    ) else {
+    let (Some(task), Some(ws), Some(p)) = (&intent.task, &intent.ws, &intent.r.remote) else {
         return Ok(());
     };
     if p.core_id != host.core_id {
@@ -545,27 +599,11 @@ pub fn recover_intent(
     // is still recorded, so what it filed drains against it, and the task is
     // dormant at once, so the replacement is never sent to or ended.
     let replaced = host.verify(task.as_str())?.state == "replaced";
-    let mut lock = j.lock()?;
-    if !lock.state().intents.contains_key(&intent.seq) {
-        return Ok(());
-    }
-    let mut entries = started_entries(host, ws, task, space, &t.title, &prepared, &launched);
-    // A crash between the two lines of the start left the tab recorded already.
-    let address = host.address(&launched.incarnation.terminal);
-    if lock
-        .state()
-        .resources
-        .iter()
-        .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released)
-    {
-        entries.remove(0);
-    }
-    if replaced {
-        entries.push(entry(Kind::TaskDormant {
-            reason: "replaced_after_restart".into(),
-        }));
-    }
-    lock.append(&actor, now(), entries)?;
+    let started = Started {
+        prepared,
+        launch: launched,
+    };
+    record_start(&mut j.lock()?, &actor, now(), host, task, &started, replaced)?;
     Ok(())
 }
 
@@ -762,10 +800,11 @@ pub fn task_send(
     }
 }
 
-/// Close a remote task: its host stops accepting filings, everything it
-/// accepted is ingested under the drain lock, and only then is the task
-/// closed with that final sequence. An unreachable host is refused unless
-/// the person discards what it still holds.
+/// Close a remote task: its host stops accepting filings, preparations and
+/// launches; an agent it launched that the origin has not recorded is
+/// recorded; everything it accepted is ingested under the drain lock, and
+/// only then is the task closed with that final sequence. An unreachable
+/// host is refused unless the person discards what it still holds.
 pub fn task_close(
     ctx: &Ctx,
     c: &Caller,
@@ -814,17 +853,28 @@ pub fn task_close(
         }
     };
     let lock = ingest::drain_lock(&ctx.paths, &t.id, Duration::from_secs(30))?;
-    let final_seq = match host.call("seal", &remote::task_arg(t.id.as_str()), None) {
-        Ok(reply) => reply["final_seq"].as_u64(),
-        // The host never prepared it: nothing was ever filed there.
-        Err(e) if remote::refusal(&e) == Some("not_prepared") => None,
-        Err(e) => return Err(passed_on(e)),
-    };
-    if let (Some(last), Some(_)) = (final_seq, &t.remote_binding) {
+    let sealed: SealReply = host
+        .call_as("seal", &remote::task_arg(t.id.as_str()), None)
+        .map_err(passed_on)?;
+    // Decided from fresh state: a launch the origin has not recorded yet (its
+    // start is in flight or its reply was lost) is recorded now, so the agent
+    // is owned and what it filed drains against the original incarnation.
+    if let Some(started) = &sealed.started {
+        let unrecorded = j
+            .read_state()?
+            .intents
+            .values()
+            .any(|i| i.task.as_ref() == Some(&t.id) && i.r.remote.is_some());
+        if unrecorded {
+            let replaced = host.verify(t.id.as_str()).map_err(passed_on)?.state == "replaced";
+            record_start(&mut j.lock()?, &c.actor(), ctx.now(), &host, &t.id, started, replaced)?;
+        }
+    }
+    let last = sealed.final_seq;
+    if last > 0 {
         let now = || ctx.now();
         ingest::drain_locked(&host, &ctx.paths, &t.id, &now, &lock)?;
-        let read = j.read_state()?;
-        let seen = read.tasks.get(&t.id).map_or(0, |t| t.remote_seq);
+        let seen = j.read_state()?.tasks.get(&t.id).map_or(0, |t| t.remote_seq);
         if seen < last {
             return Err(super::error::not_ready(
                 "remote_unread",
@@ -836,12 +886,12 @@ pub fn task_close(
         }
     }
     let seq = close(RemoteClose {
-        final_seq,
+        final_seq: Some(last),
         discard_unread: false,
     })?;
     drop(lock);
     let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
-    Ok(json!({"seq": seq, "checks": checks, "remote_final_seq": final_seq}))
+    Ok(json!({"seq": seq, "checks": checks, "remote_final_seq": last}))
 }
 
 /// Remove a closed or released remote task's host records once its host is
@@ -849,11 +899,7 @@ pub fn task_close(
 pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
     let discard = t.remote_close.as_ref().is_some_and(|c| c.discard_unread);
     if discard {
-        match host.call("seal", &remote::task_arg(t.id.as_str()), None) {
-            Ok(_) => {}
-            Err(e) if remote::refusal(&e) == Some("not_prepared") => {}
-            Err(e) => return Err(e),
-        }
+        host.call("seal", &remote::task_arg(t.id.as_str()), None)?;
     }
     let mut args = remote::task_arg(t.id.as_str());
     if discard {

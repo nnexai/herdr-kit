@@ -34,6 +34,13 @@ const NOW: u64 = 1_800_000_000_000;
 
 type Tamper = Box<dyn Fn(&str, &mut Value) + Send>;
 type Stall = Arc<(Mutex<bool>, Condvar)>;
+/// An exec of `verb` that waits on `gate` before host B serves it, or after
+/// (`served`), holding back its reply.
+struct Hold {
+    verb: &'static str,
+    served: bool,
+    gate: Stall,
+}
 
 /// Both machines as the tests see them.
 struct World {
@@ -75,6 +82,8 @@ struct World {
     fg_foreign: bool,
     /// Runs right after host B's hc started a terminal.
     after_run: Option<Box<dyn Fn() + Send>>,
+    /// An exec of one verb that waits on its gate.
+    hold: Option<Hold>,
     pid: u32,
 }
 type Shared = Arc<Mutex<World>>;
@@ -215,6 +224,19 @@ impl Hc for HostHc {
     }
 }
 
+/// Waits until `gate` is released, for at most 40 s.
+fn wait_for(gate: &Stall) {
+    let (lock, cv) = &**gate;
+    let released = lock.lock().unwrap();
+    let _ = cv
+        .wait_timeout_while(released, Duration::from_secs(40), |r| !*r)
+        .unwrap();
+}
+fn release(gate: &Stall) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+}
+
 /// `hc exec --on <core id>`, served by host B's real `remote` verbs. Herdr
 /// checks the core on connect: addressed to any other core, nothing arrives.
 struct SimExec {
@@ -226,11 +248,7 @@ impl Exec for SimExec {
         assert_ne!(on, MACHINE, "operations are addressed by core id, never by name");
         let stall = self.world.lock().unwrap().stall.clone();
         if let Some(stall) = stall {
-            let (lock, cv) = &*stall;
-            let released = lock.lock().unwrap();
-            let _ = cv
-                .wait_timeout_while(released, Duration::from_secs(40), |r| !*r)
-                .unwrap();
+            wait_for(&stall);
         }
         let input = input.unwrap_or_default().to_vec();
         let at = argv.iter().position(|a| a == "remote").expect("remote verb");
@@ -260,6 +278,16 @@ impl Exec for SimExec {
             }
             verb
         };
+        let held = |served: bool| {
+            let w = self.world.lock().unwrap();
+            let gate = w.hold.as_ref().filter(|h| h.verb == verb && h.served == served);
+            let gate = gate.map(|h| h.gate.clone());
+            drop(w);
+            if let Some(gate) = gate {
+                wait_for(&gate);
+            }
+        };
+        held(false);
         let ctx = host_ctx(&self.root, self.world.clone());
         let (mut reply, code) = match argv[at + 1].as_str() {
             "serve" => {
@@ -278,6 +306,7 @@ impl Exec for SimExec {
             }
             other => panic!("unknown remote command {other}"),
         };
+        held(true);
         let mut w = self.world.lock().unwrap();
         if let Some(i) = w.lose_reply.iter().position(|v| *v == verb) {
             w.lose_reply.remove(i);
@@ -560,6 +589,7 @@ impl Env {
             truncate: None,
             send_error: None,
             stall: None,
+            hold: None,
             app_down: false,
             fg_pending: 0,
             fg_foreign: false,
@@ -1164,6 +1194,117 @@ fn a_report_after_an_unpublished_number_is_ingested_before_close() {
     assert!(reported < closed);
     assert_eq!(kinds_of(&ctx, "task.note").len(), 1);
     assert_eq!(task_of(&ctx, &task).remote_seq, 3);
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A close that wins against placement before the host prepared anything
+/// leaves a tombstone: the starter's later prepare and launch are refused
+/// before anything runs, its intent is abandoned, and the close stays ordinary.
+#[test]
+fn a_close_before_prepare_fences_the_start() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "prepare",
+        served: false,
+        gate: gate.clone(),
+    });
+    let args = env.args(&ws, "coord-default");
+    std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the placement", || !kinds_of(&ctx, "task.placed").is_empty());
+        let out = place::task_close(&ctx, &person(), &task, "not needed", None, false).unwrap();
+        assert_eq!(out["remote_final_seq"], 0);
+        release(&gate);
+        let err = starter.join().unwrap().unwrap_err();
+        assert_eq!(code(&err), "task_sealed", "{err:#}");
+    });
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.intents.is_empty());
+    assert!(state.anomalies.is_empty());
+    let t = &state.tasks[&task];
+    assert_eq!(t.state, TaskState::Closed);
+    assert!(t.outcome.is_none(), "closed by the person, not abandoned");
+    assert!(!t.remote_close.as_ref().unwrap().discard_unread);
+    let closed = kinds_of(&ctx, "task.closed");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].data["reason"], "not needed");
+    assert!(!env.host_dir(&task).join("prepared.json").exists());
+    let err = env
+        .pinned(&ctx)
+        .call("launch", &remote::task_arg(task.as_str()), None)
+        .unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("task_sealed"));
+    assert_eq!(env.runs(), 0);
+}
+
+/// A close racing a launch the origin has not recorded yet: the seal returns
+/// the host's launch record, the close records the agent as the task's and
+/// drains what it filed against it, release checks keep it, and the
+/// starter's late reply adds nothing.
+#[test]
+fn a_close_during_an_unrecorded_launch_owns_and_drains_the_agent() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "launch",
+        served: true,
+        gate: gate.clone(),
+    });
+    let args = env.args(&ws, "coord-default");
+    let out = std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the launch", || env.host_dir(&task).join("launch.json").is_file());
+        // Accepted by the host before the origin knows the agent.
+        env.report(question("red or blue?"));
+        let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+        release(&gate);
+        let err = starter.join().unwrap().unwrap_err();
+        assert_eq!(code(&err), "task_closed", "{err:#}");
+        out
+    });
+    assert_eq!(out["remote_final_seq"], 1);
+    let kinds = env.journal(&ctx);
+    let at = |k: &str| kinds.iter().position(|x| x == k).unwrap();
+    assert!(at("task.started") < at("task.reported"));
+    assert!(at("task.reported") < at("task.closed"));
+    assert_eq!(kinds_of(&ctx, "res.created").len(), 1);
+    assert_eq!(kinds_of(&ctx, "task.started").len(), 1);
+    assert_eq!(kinds_of(&ctx, "task.reported").len(), 1);
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.anomalies.is_empty());
+    assert!(state.intents.is_empty());
+    let t = &state.tasks[&task];
+    assert_eq!(t.state, TaskState::Closed);
+    assert_eq!(t.remote_seq, 1);
+    assert_eq!(t.remote_binding.as_ref().unwrap().incarnation.terminal, "t1");
+    // Owned once, and kept by the release checks: its session is not recorded.
+    let tabs: Vec<_> = state
+        .resources
+        .iter()
+        .filter(|r| r.r.r#type == ResType::Tab)
+        .collect();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].r.name, address("t1"));
+    assert_eq!(tabs[0].task.as_ref(), Some(&task));
+    assert!(tabs[0].owned && !tabs[0].released);
+    let checks = out["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["ok"] == false), "{checks:?}");
+    assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill")));
+    assert_eq!(env.runs(), 1);
 }
 
 /// Fault 6: a link that drops after the host confirmed the agent but before

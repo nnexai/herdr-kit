@@ -117,7 +117,8 @@ pub(super) fn launch_failed(
         &format!("launch failed: {error}"),
     )
 }
-/// Close a task whose launch never happened and release its intents.
+/// Close a task whose launch never happened and release its intents; a task
+/// closed meanwhile only has its intents released.
 pub(super) fn abandon_launch(
     lock: &mut super::journal::Locked<'_>,
     actor: &super::kinds::Actor,
@@ -126,15 +127,23 @@ pub(super) fn abandon_launch(
     task: &TaskId,
     reason: &str,
 ) -> Result<()> {
-    let mut entries = vec![(
-        Some(ws.clone()),
-        Some(task.clone()),
-        Kind::TaskClosed {
-            reason: reason.into(),
-            outcome: Some(TaskOutcome::Abandoned),
-            remote: None,
-        },
-    )];
+    let mut entries = Vec::new();
+    if lock
+        .state()
+        .tasks
+        .get(task)
+        .is_some_and(|t| t.state != TaskState::Closed)
+    {
+        entries.push((
+            Some(ws.clone()),
+            Some(task.clone()),
+            Kind::TaskClosed {
+                reason: reason.into(),
+                outcome: Some(TaskOutcome::Abandoned),
+                remote: None,
+            },
+        ));
+    }
     for intent in lock
         .state()
         .intents
@@ -151,7 +160,9 @@ pub(super) fn abandon_launch(
             },
         ));
     }
-    lock.append(actor, now, entries)?;
+    if !entries.is_empty() {
+        lock.append(actor, now, entries)?;
+    }
     Ok(())
 }
 pub fn ws_open(ctx: &Ctx, c: &Caller, a: &cli::WsOpen) -> Result<Value> {
