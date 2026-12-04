@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
@@ -237,13 +237,81 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
     s.contains("/.ssh/") || s.contains("/.gnupg/") || s.contains("/.aws/")
 }
 
+/// A local file that passed the attachment barrier, opened once: `file` is
+/// the very object every check below was made on or bound to.
 pub(super) struct ValidatedLocal {
-    pub normalized: PathBuf,
+    pub file: File,
     pub canonical_file: PathBuf,
     pub label: String,
     pub bytes: u64,
 }
 
+/// Open `path` read-only as one bounded regular-file descriptor.
+///
+/// The final component is never followed (`O_NOFOLLOW`: a symlink there is
+/// refused, not resolved), and `O_NONBLOCK | O_NOCTTY` keep a FIFO or device
+/// swapped in from blocking the open or becoming the controlling terminal.
+/// The opened object must be a regular file, so reading it never blocks.
+/// Callers bind every further check to this descriptor through its returned
+/// metadata (`(dev, ino)`, owner, link count, size) and copy from it, never
+/// from the path again. A missing file is `attachment_not_found`; a symlink
+/// or any other non-regular object is `unsafe_attachment_path`.
+pub(super) fn open_regular(path: &Path, what: &str) -> Result<(File, fs::Metadata)> {
+    use rustix::fs::OFlags;
+    use rustix::io::Errno;
+    let not_regular = || {
+        error::refused(
+            "unsafe_attachment_path",
+            format!(
+                "refusing {what} that is not a regular file: {}",
+                path.display()
+            ),
+        )
+    };
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(error::refused(
+                "attachment_not_found",
+                format!("{what} not found: {}", path.display()),
+            ));
+        }
+        // A symlink (ELOOP) or a socket (ENXIO) in place of a file.
+        Err(e) if matches!(Errno::from_io_error(&e), Some(Errno::LOOP | Errno::NXIO)) => {
+            return Err(not_regular());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular());
+    }
+    Ok((file, meta))
+}
+
+/// Whether two metadata describe the same filesystem object.
+pub(super) fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// The attachment barrier: a regular file outside protected state, opened
+/// once through [`open_regular`] and returned open.
+///
+/// The final component is never followed. The pre-open checks (lexical
+/// protected path, `symlink_metadata`) keep symlinks, devices and FIFOs from
+/// normally being opened at all; the opened descriptor must be the object
+/// they saw, and after the open it must still be reachable, as that same
+/// `(dev, ino)` and not as a symlink, at a canonical path outside protected
+/// state. Anything that changed in between is refused as
+/// `unsafe_attachment_path`, so what gets copied is what was checked.
+///
+/// Limit: a hard link to a protected file placed at an ordinary path is not
+/// detected; that is inside the same-user operator trust boundary.
 pub(super) fn validate_local_regular_file(
     raw: &Path,
     coord_paths: &CoordPaths,
@@ -285,26 +353,42 @@ pub(super) fn validate_local_regular_file(
             format!("attachment must be a regular file: {}", raw.display()),
         ));
     }
+    let changed = || {
+        error::refused(
+            "unsafe_attachment_path",
+            format!(
+                "refusing attachment that changed while it was checked: {}",
+                raw.display()
+            ),
+        )
+    };
+    let (file, opened) = open_regular(&normalized, "attachment")?;
+    if !same_object(&opened, &meta) {
+        return Err(changed());
+    }
     let parent = normalized
         .parent()
         .context("attachment path has no parent")?;
     let file_name = normalized
         .file_name()
         .context("attachment path has no file name")?;
-    let canon_parent = fs::canonicalize(parent)?;
-    let canonical_file = canon_parent.join(file_name);
+    let canonical_file = fs::canonicalize(parent)?.join(file_name);
     if is_sensitive_path(&canonical_file, coord_paths) {
         return Err(error::refused(
             "unsafe_attachment_path",
             format!("refusing sensitive attachment path: {}", raw.display()),
         ));
     }
+    match fs::symlink_metadata(&canonical_file) {
+        Ok(now) if now.file_type().is_file() && same_object(&now, &opened) => {}
+        _ => return Err(changed()),
+    }
     let label = file_name.to_string_lossy().into_owned();
     Ok(ValidatedLocal {
-        normalized,
+        file,
         canonical_file,
         label,
-        bytes: meta.len(),
+        bytes: opened.len(),
     })
 }
 
@@ -412,7 +496,7 @@ pub fn stage_for_report(
             idx - 1,
             Source {
                 label: valid.label,
-                path: &valid.normalized,
+                file: valid.file,
                 display: source,
                 bytes: valid.bytes,
                 machine: None,
@@ -472,37 +556,35 @@ pub fn stage_for_report(
     Ok(out)
 }
 
-/// A file to stage: its label, where to read it, what to record as its
-/// source, its expected size, and the machine it came from.
-pub(super) struct Source<'a> {
+/// A file to stage: its label, the opened file to copy, what to record as
+/// its source, its expected size, and the machine it came from.
+pub(super) struct Source {
     pub label: String,
-    pub path: &'a Path,
+    pub file: File,
     pub display: String,
     pub bytes: u64,
     pub machine: Option<String>,
 }
 
-/// Copy `src` into a new private file `target` while hashing it, stopping once
-/// more than `limit` bytes were read. Returns the size and full SHA-256, or
-/// the bytes read when the limit was exceeded (nothing is left behind then).
+/// Copy the already opened `src` into a new private file `target` while
+/// hashing it, stopping once more than `limit` bytes were read. Nothing is
+/// reopened by path: the bytes are those of the object the caller validated
+/// (a regular file from [`open_regular`], so reads never block), even if its
+/// path was replaced since. Returns the size and full SHA-256, or the bytes
+/// read when the limit was exceeded (nothing is left behind then).
 pub(super) fn copy_capped(
-    src: &Path,
+    src: &mut File,
     target: &Path,
     limit: u64,
 ) -> Result<std::result::Result<(u64, String), u64>> {
     let dir = target.parent().context("staging target has no parent")?;
     no_links(target, SymlinkMessage::WithPath)?;
-    let mut file = File::open(src)?;
-    ensure!(
-        file.metadata()?.file_type().is_file(),
-        "attachment source is not a regular file"
-    );
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut copied = 0u64;
     loop {
-        let n = file.read(&mut buf)?;
+        let n = src.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -534,7 +616,7 @@ pub(super) fn stage_one(
     ws: &WsId,
     task: &TaskId,
     index: usize,
-    source: Source<'_>,
+    mut source: Source,
     ws_used: &mut u64,
     total_used: &mut u64,
 ) -> Result<(AttachmentRef, Option<String>)> {
@@ -576,7 +658,7 @@ pub(super) fn stage_one(
     let limit = MAX_STAGE_FILE_BYTES
         .min(MAX_STAGE_WS_BYTES.saturating_sub(*ws_used))
         .min(MAX_STAGE_TOTAL_BYTES.saturating_sub(*total_used));
-    let (copied, digest) = match copy_capped(source.path, &task_dir.join(&file_name), limit)? {
+    let (copied, digest) = match copy_capped(&mut source.file, &task_dir.join(&file_name), limit)? {
         Ok(done) => done,
         Err(read) => {
             let warning = format!(
@@ -611,7 +693,7 @@ pub(super) fn stage_fetched(
     ws: &WsId,
     task: &TaskId,
     index: usize,
-    source: Source<'_>,
+    source: Source,
 ) -> Result<(AttachmentRef, Option<String>)> {
     paths.ensure()?;
     let mut ws_used = dir_bytes(&paths.artifacts_ws(ws));

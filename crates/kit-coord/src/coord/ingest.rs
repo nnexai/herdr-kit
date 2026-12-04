@@ -373,6 +373,8 @@ fn record(
             ));
         }
         if a.mode == "staged" && transfer.is_none() {
+            let fetched = files.path().join(format!("a{}", a.index));
+            let (file, _) = artifacts::open_regular(&fetched, "fetched attachment")?;
             let (staged, _) = artifacts::stage_fetched(
                 paths,
                 &ws,
@@ -380,7 +382,7 @@ fn record(
                 index,
                 Source {
                     label: a.label.clone(),
-                    path: &files.path().join(format!("a{}", a.index)),
+                    file,
                     display: source,
                     bytes: a.size.unwrap_or(0),
                     machine: Some(host.machine.clone()),

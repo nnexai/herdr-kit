@@ -1696,6 +1696,116 @@ fn the_designated_result_file_is_filed_and_ingested() {
     }
 }
 
+/// What passes the result and attachment checks is exactly what is copied:
+/// a path replaced after its checks, by another file or by a link to a key,
+/// still yields the checked original, and the replaced path is refused.
+#[test]
+fn a_file_replaced_after_its_checks_is_copied_as_checked() {
+    use sha2::{Digest, Sha256};
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    let hctx = env.host();
+    let task_dir = env.host_dir(&task);
+    let designated = task_dir.join("result.md");
+    let notes = env.repo.join("notes.txt");
+    let key = remote::host_key_path(&hctx.paths, ORIGIN);
+    let original = b"the checked original";
+    let digest: String = Sha256::digest(original)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let out = tempfile::tempdir().unwrap();
+    let mut n = 0;
+    for path in [&designated, &notes] {
+        for to_link in [false, true] {
+            std::fs::write(path, original).unwrap();
+            let mut file = if path == &designated {
+                let (file, bytes) = host::designated_result(&hctx.paths, &task_dir, path)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(bytes, original.len() as u64);
+                file
+            } else {
+                super::artifacts::validate_local_regular_file(path, &hctx.paths)
+                    .unwrap()
+                    .file
+            };
+            if to_link {
+                std::fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(&key, path).unwrap();
+            } else {
+                let other = env.repo.join("replacement");
+                std::fs::write(&other, "the replacement, longer than the original").unwrap();
+                std::fs::rename(&other, path).unwrap();
+            }
+            n += 1;
+            let target = out.path().join(format!("copy{n}"));
+            let (size, sha256) = super::artifacts::copy_capped(&mut file, &target, 1 << 20)
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), original);
+            assert_eq!(
+                (size, sha256.as_str()),
+                (original.len() as u64, digest.as_str())
+            );
+            if to_link {
+                let err = env
+                    .file(Filing::Report {
+                        outcome: cli::ReportKind::Done,
+                        summary: "done",
+                        result: Some(path),
+                        attach: &[],
+                        attach_ref: &[],
+                    })
+                    .unwrap_err();
+                assert_eq!(code(&err), "unsafe_attachment_path", "{err:#}");
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    assert_eq!(env.outbox_len(&task), 0);
+}
+
+/// The designated name cannot alias another file through a hard link, and
+/// a FIFO there is refused at once instead of blocking the report.
+#[test]
+fn a_hard_linked_or_fifo_designated_result_is_refused() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    let designated = env.host_dir(&task).join("result.md");
+    let key = remote::host_key_path(&env.host().paths, ORIGIN);
+    let report = || {
+        env.file(Filing::Report {
+            outcome: cli::ReportKind::Done,
+            summary: "done",
+            result: Some(&designated),
+            attach: &[],
+            attach_ref: &[],
+        })
+        .unwrap_err()
+    };
+    std::fs::hard_link(&key, &designated).unwrap();
+    let err = report();
+    assert_eq!(code(&err), "unsafe_attachment_path", "{err:#}");
+    assert_eq!(env.outbox_len(&task), 0);
+    std::fs::remove_file(&designated).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &designated,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let err = report();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(code(&err), "unsafe_attachment_path", "{err:#}");
+    assert_eq!(env.outbox_len(&task), 0);
+}
+
 /// Reachability before every mutation: an unreachable or retargeted host
 /// receives no send, seal, close, release kill or forget, and enrolment
 /// pushes no key.

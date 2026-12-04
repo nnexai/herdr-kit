@@ -812,10 +812,16 @@ write the next numbered outbox entry atomically and set the terminal label
 `coord.outbox=<seq>` as a wake hint. Encoded caps keep every accepted entry
 within one origin journal line: a summary up to 8 KiB and a note up to
 16 KiB (`summary_too_large`), attachment labels and sources up to 1 KiB and
-the whole entry up to 32 KiB (`entry_too_large`). The result passes the same
-protected-path barrier as attachments and is capped at 1 MiB. Results,
-attachments and metadata share a 50 MiB budget per task (`outbox_full`;
-an attachment that does not fit becomes a truthful reference).
+the whole entry up to 32 KiB (`entry_too_large`). The task's designated
+result file is accepted when it is a regular file owned by the host user,
+with a single link, reached without a symlink from the coord directory
+down; any other result and every attachment passes the protected-path
+barrier. The result is capped at 1 MiB. Each file is validated and copied
+through one opened descriptor that never follows a final symlink, so a file
+replaced during filing is either refused or copied as the validated
+original. Results, attachments and metadata share a 50 MiB budget per task
+(`outbox_full`; an attachment that does not fit becomes a truthful
+reference).
 
 The origin ingests on the hint and on every reconcile, under a per-task drain
 lock: it checks each blob's size and digest and the entry against the

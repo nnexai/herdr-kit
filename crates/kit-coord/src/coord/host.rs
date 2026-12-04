@@ -28,6 +28,7 @@ use super::caller::Caller;
 use super::cli::ReportKind;
 use super::ids::{TaskId, WsId};
 use super::kinds::{Checkout, SessionMode, SessionRef};
+use super::paths::CoordPaths;
 use super::remote::{
     self, Delegation, Header, HostIncarnation, Key, MAX_BODY, MAX_CHUNK, MAX_HEADER, MAX_REPLY,
     MAX_SKEW_MS, Origin, PROTOCOL, sha256_hex,
@@ -1211,41 +1212,48 @@ fn capped(what: &str, value: &str, cap: usize) -> Result<()> {
 }
 
 /// The task's own result file, exactly as `prepare` named it in the first
-/// message: the one file inside the host's state a delegate may file. It must
-/// be a regular file owned by this user, with no symlink from the coord
-/// directory down. `None` when `raw` names any other path, which then goes
-/// through the attachment barrier like every attachment.
-fn designated_result(s: &Served<'_>, task: &TaskId, raw: &Path) -> Result<Option<(PathBuf, u64)>> {
-    let designated = s.dir(task).join("result.md");
-    let paths = &s.ctx.paths;
+/// message (`result.md` in `task_dir`): the one file inside the host's state
+/// a delegate may file. `None` when `raw` names any other path, which then
+/// goes through the attachment barrier like every attachment.
+///
+/// The file is opened once through [`artifacts::open_regular`] (final
+/// component never followed, bounded open) and returned open, with its
+/// size; every check is made on or bound to that descriptor: a regular file
+/// owned by this user with a single link (the name cannot alias another
+/// file, such as a key), and, after the open, reached without a symlink from
+/// the coord directory down as that same `(dev, ino)`. Symlinks above the
+/// coord directory stay inside the operator's trust boundary. A file
+/// replaced during the checks is refused or its checked original is copied.
+pub(super) fn designated_result(
+    paths: &CoordPaths,
+    task_dir: &Path,
+    raw: &Path,
+) -> Result<Option<(File, u64)>> {
+    let designated = task_dir.join("result.md");
     let canonical = fs::canonicalize(&paths.dir)?.join(designated.strip_prefix(&paths.dir)?);
     let normalized = artifacts::lexically_normalize(raw)?;
     if normalized != designated && normalized != canonical {
         return Ok(None);
     }
-    let unsafe_path = || {
-        refuse(
+    let (file, meta) = artifacts::open_regular(&designated, "result file")?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.nlink() != 1 {
+        return Err(refuse(
             "unsafe_attachment_path",
             format!("refusing result path: {}", raw.display()),
-        )
-    };
-    let meta = match fs::symlink_metadata(&designated) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refuse(
-                "attachment_not_found",
-                format!("result file not found: {}", raw.display()),
-            ));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if !meta.file_type().is_file()
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || fs::canonicalize(&designated)? != canonical
-    {
-        return Err(unsafe_path());
+        ));
     }
-    Ok(Some((designated, meta.len())))
+    let unchanged = fs::canonicalize(&designated).is_ok_and(|now| now == canonical)
+        && fs::symlink_metadata(&designated).is_ok_and(|now| artifacts::same_object(&now, &meta));
+    if !unchanged {
+        return Err(refuse(
+            "unsafe_attachment_path",
+            format!(
+                "refusing result file that changed while it was checked: {}",
+                raw.display()
+            ),
+        ));
+    }
+    Ok(Some((file, meta.len())))
 }
 
 /// Durably stage a remote delegate's report or note as the next outbox
@@ -1331,11 +1339,11 @@ pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
             if let Some(result) = result {
                 // The task's own designated file, or else the same
                 // protected-path barrier as attachments.
-                let (path, bytes) = match designated_result(&s, task, result)? {
+                let (mut file, bytes) = match designated_result(&ctx.paths, &s.dir(task), result)? {
                     Some(found) => found,
                     None => {
                         let valid = artifacts::validate_local_regular_file(result, &ctx.paths)?;
-                        (valid.normalized, valid.bytes)
+                        (valid.file, valid.bytes)
                     }
                 };
                 if bytes > MAX_TEXT {
@@ -1345,7 +1353,7 @@ pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
                     return Err(full("result"));
                 }
                 match artifacts::copy_capped(
-                    &path,
+                    &mut file,
                     &tmp.path().join("result"),
                     MAX_TEXT.min(budget),
                 )? {
@@ -1359,7 +1367,7 @@ pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
             let mut items = Vec::new();
             for (i, raw) in attach.iter().enumerate() {
                 let index = i + 1;
-                let valid = artifacts::validate_local_regular_file(raw, &ctx.paths)?;
+                let mut valid = artifacts::validate_local_regular_file(raw, &ctx.paths)?;
                 let source = valid.canonical_file.to_string_lossy().into_owned();
                 capped("attachment label", &valid.label, MAX_FIELD)?;
                 capped("attachment source", &source, MAX_FIELD)?;
@@ -1386,7 +1394,7 @@ pub fn file(ctx: &Ctx, caller: &Caller, filing: Filing<'_>) -> Result<Value> {
                 }
                 let target = tmp.path().join(format!("a{index}"));
                 let limit = artifacts::MAX_STAGE_FILE_BYTES.min(budget);
-                match artifacts::copy_capped(&valid.normalized, &target, limit)? {
+                match artifacts::copy_capped(&mut valid.file, &target, limit)? {
                     Ok((size, sha256)) => {
                         budget -= size;
                         items.push(json!({"index": index, "label": valid.label, "kind": kind,
