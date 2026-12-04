@@ -461,6 +461,9 @@ pub fn task_start(
             ),
         });
     }
+    // Shared until the task is reserved: an unenrolment of the machine waits
+    // for this start and then sees its task, or this start sees it gone.
+    let pairing = ctx.paths.pairing_lock(&machine, false)?;
     if !remote::Machines::load(&ctx.paths)?
         .machines
         .contains_key(&machine)
@@ -580,6 +583,7 @@ pub fn task_start(
     items.push(entry(Kind::ResIntent(intent)));
     l.append(&c.actor(), ctx.now(), items)?;
     drop(l);
+    drop(pairing);
 
     // A refusal decides nothing alone: only a seal reply without a launch
     // closes the task. Any other failure keeps the intent, and the watcher

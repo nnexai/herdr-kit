@@ -785,7 +785,16 @@ error names the two explicit recoveries: `kit-coord machines unenroll
 contacting it (refused while a task on it is open; host cleanup still
 pending is given up), and `kit-coord remote unpair --origin <core id>` on
 the host deletes that origin's key there under the same rule as `unpair`.
-Both are the person's commands.
+Both are the person's commands. Unenrolment and placement never interleave:
+an unenrolment holds the machine's pairing lock throughout and checks for
+open tasks once under it, and a start holds it shared from its pin through
+`hello` to the journal reservation of its task. On the host every
+authenticated request but `unpair` holds the origin's pairing lock shared
+while it acts, and is refused (`remote_unauthenticated`) if the key was
+removed or replaced since its MAC was checked; `unpair` and `remote unpair`
+take it exclusively before checking for records, so they wait for such a
+request and then see what it recorded. A lock still busy after 10 s is
+`pairing_busy`.
 
 **Protocol 3.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`

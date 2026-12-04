@@ -2599,6 +2599,86 @@ fn unenrolment_removes_both_keys_over_the_signed_channel() {
     env.enroll(&ctx, &file).unwrap();
 }
 
+/// t9 finding 1: an unenrolment waits for a start that already passed its
+/// `hello`, then sees the task it reserved: nothing is revoked under it.
+#[test]
+fn unenroll_waits_for_a_start_that_passed_hello() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "hello",
+        served: true,
+        gate: gate.clone(),
+    });
+    let args = env.args(&ws, "coord-default");
+    let (started, unenrolled) = std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the hello", || env.w().execs.iter().any(|v| v == "hello"));
+        let unenroll =
+            scope.spawn(|| remote::unenroll(&env.origin(), &person().actor(), MACHINE, false));
+        std::thread::sleep(Duration::from_millis(300));
+        release(&gate);
+        (starter.join().unwrap(), unenroll.join().unwrap())
+    });
+    started.unwrap();
+    let err = unenrolled.unwrap_err();
+    assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
+    assert!(env.w().execs.iter().all(|v| v != "unpair"));
+    assert_eq!(task_of(&ctx, &task).state, TaskState::Running);
+    assert!(remote::host_key_path(&env.host().paths, ORIGIN).exists());
+    assert!(remote::origin_key_path(&ctx.paths, MACHINE).exists());
+    assert!(remote::Machines::load(&ctx.paths).unwrap().machines.contains_key(MACHINE));
+    place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    assert_eq!(task_of(&ctx, &task).state, TaskState::Closed);
+}
+
+/// t9 finding 1: the host's `unpair` waits for a request that already passed
+/// authentication, then sees what it recorded and keeps the key.
+#[test]
+fn an_unpair_waits_for_an_authenticated_mutation() {
+    use fs2::FileExt;
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let dir = CoordPaths::new(env.b.path()).dir;
+    let open = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .unwrap()
+    };
+    // The start's `prepare` waits for this inside `serve`, after authentication.
+    let task_lock = open(&dir.join("remote").join(ORIGIN).join(format!("{}.lock", task.as_str())));
+    FileExt::lock_exclusive(&task_lock).unwrap();
+    let pairing = dir.join("locks").join(format!("pairing-{ORIGIN}"));
+    let args = env.args(&ws, "coord-default");
+    let (started, unpaired) = std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the authenticated prepare", || {
+            env.w().execs.iter().any(|v| v == "prepare")
+                && pairing.exists()
+                && FileExt::try_lock_exclusive(&open(&pairing)).is_err()
+        });
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(task_lock);
+        });
+        let unpaired = host::unpair(&env.host(), ORIGIN);
+        (starter.join().unwrap(), unpaired)
+    });
+    let err = unpaired.unwrap_err();
+    assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
+    assert!(remote::host_key_path(&env.host().paths, ORIGIN).exists());
+    started.unwrap();
+    assert_eq!(task_of(&ctx, &task).state, TaskState::Running);
+}
+
 /// Finding 1: a close while the link is down, then cleanup on reconnect,
 /// keeps the seal as a tombstone: a starter that resumes afterwards is
 /// refused before anything runs.

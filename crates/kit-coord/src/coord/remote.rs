@@ -28,7 +28,7 @@ use super::Ctx;
 use super::adapter::{Exec, MachineInfo, Term, error_kind};
 use super::error;
 use super::kinds::{Actor, HostRef, Kind, RemoteStart};
-use super::state::{State, Task, TaskState};
+use super::state::{Task, TaskState};
 use super::paths::CoordPaths;
 
 pub use super::kinds::Incarnation as HostIncarnation;
@@ -416,6 +416,7 @@ const PASSED_ON: &[&str] = &[
     "outbox_not_empty",
     "terminal_live",
     "remote_tasks_remain",
+    "pairing_busy",
     "invalid_request",
 ];
 /// A host refusal as this coordinator's own refusal.
@@ -853,33 +854,39 @@ pub fn enroll(
 /// already forgot the key (an earlier reply was lost) or cannot be reached.
 /// Every task pinned to the machine must be closed first; host cleanup
 /// still pending for them is given up, and what the host holds stays there.
+/// The machine's pairing is held exclusively throughout, so no start
+/// reserves a task on it meanwhile.
 pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Result<Value> {
-    let mut machines = Machines::load(&ctx.paths)?;
-    if !machines.machines.contains_key(machine) {
-        return Err(error::refused(
+    let not_enrolled = || {
+        error::refused(
             "remote_not_enrolled",
             format!("machine {machine} is not enrolled in machines.json"),
-        ));
+        )
+    };
+    if !valid_component(machine) {
+        return Err(not_enrolled());
+    }
+    let _pairing = ctx.paths.pairing_lock(machine, true)?;
+    let mut machines = Machines::load(&ctx.paths)?;
+    if !machines.machines.contains_key(machine) {
+        return Err(not_enrolled());
     }
     let on_machine = |t: &&Task| t.host.as_ref().is_some_and(|h| h.machine == machine);
-    let open = |state: &State| -> Result<()> {
-        let open: Vec<&str> = state
-            .tasks
-            .values()
-            .filter(on_machine)
-            .filter(|t| t.state != TaskState::Closed)
-            .map(|t| t.id.as_str())
-            .collect();
-        if open.is_empty() {
-            return Ok(());
-        }
-        Err(error::refused(
+    let j = ctx.journal()?;
+    let state = j.read_state()?;
+    let open: Vec<&str> = state
+        .tasks
+        .values()
+        .filter(on_machine)
+        .filter(|t| t.state != TaskState::Closed)
+        .map(|t| t.id.as_str())
+        .collect();
+    if !open.is_empty() {
+        return Err(error::refused(
             "remote_tasks_remain",
             format!("tasks on {machine} are not closed: {}", open.join(", ")),
-        ))
-    };
-    let j = ctx.journal()?;
-    open(&j.read_state()?)?;
+        ));
+    }
     if !local_only {
         let host = Host::pin(ctx, machine)?;
         host.call("unpair", &[], None).map_err(|e| {
@@ -896,7 +903,6 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         })?;
     }
     let mut lock = j.lock()?;
-    open(lock.state())?;
     let summary = format!("{machine} was unenrolled; any records it holds stay there");
     let given_up: Vec<_> = lock
         .state()

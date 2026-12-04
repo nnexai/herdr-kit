@@ -499,7 +499,14 @@ pub fn serve(ctx: &Ctx, terminal: Option<&str>, input: &[u8]) -> Answer {
         return unauthenticated();
     }
     let result = if header.v == PROTOCOL || header.verb == "hello" {
-        dispatch(&served, &core, &header, body)
+        // `unpair` takes the pairing exclusively itself; every other verb acts
+        // under it shared, with the key it was authenticated with.
+        if header.verb == "unpair" {
+            dispatch(&served, &core, &header, body)
+        } else {
+            paired(ctx, &header.origin, &key)
+                .and_then(|_pairing| dispatch(&served, &core, &header, body))
+        }
     } else {
         Err(refuse(
             "remote_version_unsupported",
@@ -517,6 +524,20 @@ pub fn serve(ctx: &Ctx, terminal: Option<&str>, input: &[u8]) -> Answer {
     Answer {
         reply: remote::sign_reply(&key, &payload),
         exit: 0,
+    }
+}
+
+/// Hold an origin's pairing shared while one of its requests acts, so its
+/// key cannot be removed meanwhile; a key removed or replaced since the
+/// request was authenticated refuses it.
+fn paired(ctx: &Ctx, origin: &str, key: &remote::Key) -> Result<File> {
+    let pairing = ctx.paths.pairing_lock(origin, false)?;
+    match remote::load_key(&remote::host_key_path(&ctx.paths, origin)) {
+        Ok(Some(now)) if now.bytes() == key.bytes() => Ok(pairing),
+        _ => Err(refuse(
+            "remote_unauthenticated",
+            "the origin's pairing key was removed or replaced",
+        )),
     }
 }
 
@@ -597,8 +618,10 @@ pub fn unpair(ctx: &Ctx, origin: &str) -> Result<Value> {
 
 /// Forget an origin's key once no task directory of it holds more than its
 /// seal tombstone. Tombstones stay: task ids are never reused per origin, so
-/// a later pairing of the same origin still honours them.
+/// a later pairing of the same origin still honours them. The pairing is
+/// held exclusively, so no authenticated request acts meanwhile.
 fn forget_key(ctx: &Ctx, origin: &str) -> Result<Value> {
+    let _pairing = ctx.paths.pairing_lock(origin, true)?;
     if holds_records(&ctx.paths.dir.join("remote").join(origin))? {
         return Err(refuse(
             "remote_tasks_remain",
