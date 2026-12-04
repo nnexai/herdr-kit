@@ -74,10 +74,18 @@ pub fn apply(s: &mut State, e: &Entry) {
         .and_then(|id| s.tasks.get(id))
         .and_then(|t| t.blocked.as_ref())
         .map(|item| item.seq);
+    // A send answers nothing asked after the sender looked.
+    let answered_upto = match &kind {
+        Kind::TaskSent {
+            answers_upto: Some(upto),
+            ..
+        } => *upto,
+        _ => u64::MAX,
+    };
     project(s, e, kind);
     if let Some((id, episode_seq)) = e.task.as_ref().zip(prior_episode) {
         if s.tasks.get(id).is_some_and(|t| t.blocked.is_none()) {
-            answer_questions(s, e, id, episode_seq..=u64::MAX);
+            answer_questions(s, e, id, episode_seq..=answered_upto);
         }
     }
 }
@@ -999,6 +1007,12 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 return;
             }
             counter(&qid, &mut s.counters.question);
+            let about_revision = e
+                .task
+                .as_ref()
+                .and_then(|id| s.tasks.get(id))
+                .and_then(|t| t.blocked.as_ref())
+                .map(|item| item.revision);
             s.questions.insert(
                 qid,
                 Question {
@@ -1008,6 +1022,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     task: e.task.clone(),
                     asked_seq: e.seq,
                     asked_ms: e.ts_ms,
+                    about_revision,
                     answered: None,
                 },
             );
@@ -1026,10 +1041,12 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 seq: e.seq,
                 ts_ms: e.ts_ms,
             });
+            // Only what the question was asked about is resolved: a newer
+            // report keeps the task blocked.
             if let Some(t) = q.task.as_ref().and_then(|id| s.tasks.get_mut(id)) {
                 if t.blocked
                     .as_ref()
-                    .is_some_and(|item| item.seq <= q.asked_seq)
+                    .is_some_and(|item| q.about_revision.is_some_and(|r| item.revision <= r))
                 {
                     t.blocked = None;
                 }

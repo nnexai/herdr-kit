@@ -310,6 +310,8 @@ pub struct Question {
     pub task: Option<TaskId>,
     pub asked_seq: u64,
     pub asked_ms: u64,
+    /// The revision of the task's blocked episode the question was asked about.
+    pub about_revision: Option<u64>,
     pub answered: Option<Answer>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

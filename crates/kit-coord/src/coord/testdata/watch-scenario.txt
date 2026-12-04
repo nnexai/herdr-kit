@@ -2594,6 +2594,7 @@ state: {
       "task": "ws-aaaaaa-t1",
       "asked_seq": 49,
       "asked_ms": 1800002400000,
+      "about_revision": 42,
       "answered": {
         "text": "staging",
         "seq": 50,
@@ -2607,6 +2608,7 @@ state: {
       "task": "ws-bbbbbb-t1",
       "asked_seq": 52,
       "asked_ms": 1800009200000,
+      "about_revision": 51,
       "answered": {
         "text": "Resolved by delegate state change.",
         "seq": 55,

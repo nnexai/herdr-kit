@@ -443,12 +443,14 @@ status count and compact bar icon retain the attention indication.
 
 Attention clear, a non-blocked report, task close, coordinator `task send`,
 or answering a question linked to the episode resolves the open item.
-Progress does not imply resolution. Questions linked to that episode also
-close when a task-state change resolves it. A `task send` answers only what
-the journal held when it was sent: a question or blocked report recorded
-after that, even while the follow-up is delivered, stays open with the
-questions asked about it. A later blocked episode gets its own start time
-and schedule.
+Progress does not imply resolution. A question answers only the report it
+was asked about: when the delegate reported again before the person
+answered, the task stays blocked with the newer report. Questions linked to
+that episode also close when a task-state change resolves it. A `task send`
+answers only what the journal held when it was sent: a question or blocked
+report recorded after that, even while the follow-up is delivered, stays
+open with the questions asked about it. A later blocked episode gets its own
+start time and schedule.
 
 The first coordinator reminder is due after 600 seconds. Subsequent gaps
 double (1200, 2400, 4800, 9600), capped at 14400 seconds. This starts slowly

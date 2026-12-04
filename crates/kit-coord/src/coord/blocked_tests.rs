@@ -358,6 +358,64 @@ fn a_send_leaves_a_question_recorded_after_the_sender_looked_open() {
     assert!(views::attention(&s, None).is_empty());
 }
 
+/// A person question resolves only the report it was asked about: a newer
+/// report keeps the task blocked. A send answers no question asked after
+/// the sender looked, even when no newer report came.
+#[test]
+fn answers_and_sends_resolve_only_the_revision_they_saw() {
+    let (_dir, j, id, _) = fixture();
+    let reported = |summary: &str| Kind::TaskReported {
+        outcome: Outcome::Question,
+        summary: summary.into(),
+        result: None,
+        attachments: vec![],
+        remote: None,
+    };
+    let asked = |qid: &str| Kind::QuestionAsked {
+        qid: qid.into(),
+        text: qid.into(),
+        options: None,
+    };
+    task_event(&j, &id, START, reported("A?"));
+    task_event(&j, &id, START, asked("q1"));
+    task_event(&j, &id, START + 1, reported("B?"));
+    task_event(
+        &j,
+        &id,
+        START + 2,
+        Kind::QuestionAnswered {
+            qid: "q1".into(),
+            text: "yes".into(),
+        },
+    );
+    let s = j.read_state().unwrap();
+    assert!(s.anomalies.is_empty(), "{:?}", s.anomalies);
+    assert!(s.questions["q1"].answered.is_some());
+    assert_eq!(s.tasks[&id].blocked.as_ref().unwrap().text, "B?");
+    let items = views::attention(&s, None);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].text, "B?");
+    let looked = s.last_seq;
+    task_event(&j, &id, START + 3, asked("q2"));
+    task_event(
+        &j,
+        &id,
+        START + 4,
+        Kind::TaskSent {
+            message: "/tmp/follow-up".into(),
+            via: SendVia::Send,
+            terminal: "t31".into(),
+            started: None,
+            answers_upto: Some(looked),
+        },
+    );
+    let s = j.read_state().unwrap();
+    assert!(s.anomalies.is_empty(), "{:?}", s.anomalies);
+    assert!(s.tasks[&id].blocked.is_none());
+    assert!(s.questions["q2"].answered.is_none());
+    assert_eq!(views::attention(&s, None)[0].qid.as_deref(), Some("q2"));
+}
+
 #[test]
 fn reminders_back_off_cap_and_replay_without_reset_or_catchup_burst() {
     let (dir, mut j, id, facts) = fixture();
