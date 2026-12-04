@@ -742,22 +742,41 @@ origin requires the machine to be enrolled, `hc machine ls` to show it
 connected with the pinned id, and its key. Anything else is refused or
 treated as unknown, never as gone and never as local.
 
-**Enrolment.** The host operator lists the origin in the host's strict
-`coord/delegate.json` (name, `cwd_roots`, `roles`). The person then runs
-`kit-coord machines enroll <machine> --host-cli <host kit-coord>
---host-data-dir <host data dir>` on the origin. The key and `machines.json`
-go to the origin's own data root (the global `--data-dir`); the host paths
-must be absolute, without `..`, and are never compared with origin paths.
-Enrolment reads the pinned id from `hc machine ls`,
-generates a random 32-byte key in `coord/remote-keys/<machine>.key`, hands
-it to the host's `remote accept-origin` (which requires the origin listed
-and no key yet, and stores it in `coord/origin-keys/<origin>.key`), and
-writes the strict `coord/machines.json`. Key files are 0600 in 0700
-directories, owned by the user; another mode or owner is refused, never
-tightened, and an existing key is never replaced. A key never appears in
-argv, environment, journal, logs, errors or replies; at most its
-fingerprint (the first 8 hex digits of its SHA-256) does. Unenrolling means
-deleting the key files and the entries on both sides.
+**Pairing and enrolment.** The person pairs the two machines by hand; no
+remote request creates or replaces a key. Any Herdr peer allowed to `hc exec`
+on the host already acts as the host's user there, so the pairing key, not
+the origin's public core id, is what authorizes an origin:
+
+1. On the origin, `kit-coord machines keygen <file>` writes a new random
+   32-byte key to a new file with mode 0600 (an existing path or a link is
+   refused) and prints only its fingerprint.
+2. The person moves the file to the host themselves, for example with `scp`.
+3. The host operator lists the origin in the host's strict
+   `coord/delegate.json` (name, `cwd_roots`, `roles`) and runs there, as the
+   person, `kit-coord --data-dir <host data dir> remote pair --origin
+   <origin core id> --key-file <file>`. It requires the origin listed and no
+   key yet, and installs `coord/origin-keys/<origin>.key`. A managed
+   delegate cannot run it, and `remote serve` has no such verb.
+4. On the origin, `kit-coord machines enroll <machine> --host-cli <host
+   kit-coord> --host-data-dir <host data dir> --key-file <file>` reads the
+   pinned id from `hc machine ls`, installs `coord/remote-keys/<machine>.key`
+   from the file (refused if present), and proves the pairing with a signed
+   `hello` to the pinned core before it writes the strict
+   `coord/machines.json`. On any failure it removes the key it installed,
+   writes nothing, and names the `remote pair` command the host still needs.
+5. Delete the key file on both machines.
+
+The key and `machines.json` go to the origin's own data root (the global
+`--data-dir`); the host paths must be absolute, without `..`, and are never
+compared with origin paths. Key files are 0600 in 0700 directories, owned
+by the user; another mode or owner, or a link, is refused, never tightened,
+and an existing key is never replaced. A key never appears in argv,
+environment, journal, logs, errors or replies; at most its fingerprint (the
+first 8 hex digits of its SHA-256) does. `kit-coord machines unenroll
+<machine>` sends a signed `unpair`; the host deletes its key once it holds
+no records of the origin's tasks (`remote_tasks_remain`), then the origin
+deletes its own key and entry. With the host unreachable, delete the key
+files and entries on both sides by hand.
 
 **Protocol 2.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`
@@ -783,6 +802,7 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. |
 | `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared (the seal stays as its tombstone). Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
 | `forget` | Removes the task's host records once its outbox is empty (or, sealed, discarded) and its agent no longer runs. |
+| `unpair` | Deletes the origin's key once no task of it has host records here; the origin then forgets the machine. |
 
 A remote agent's *incarnation* is its local terminal, pid, terminal creation
 time, process start time and host boot id. Creation time and labels survive a

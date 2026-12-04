@@ -294,16 +294,6 @@ impl Exec for SimExec {
                 let answer = host::serve(&ctx, None, &input);
                 (answer.reply, answer.exit)
             }
-            "accept-origin" => {
-                let origin = &argv[at + 3];
-                match host::accept_origin(&ctx, None, origin, &input) {
-                    Ok(v) => (v, 0),
-                    Err(e) => {
-                        let (code, exit) = error::exit_of(&e);
-                        (kit_core::error::json(&e, code), exit)
-                    }
-                }
-            }
             other => panic!("unknown remote command {other}"),
         };
         held(true);
@@ -490,7 +480,27 @@ struct Env {
     clock: Arc<AtomicU64>,
 }
 impl Env {
+    /// Both machines paired with one key file and the machine enrolled.
     fn new() -> Env {
+        let env = Env::unpaired();
+        let file = env.keygen("pair.key");
+        host::pair(&env.host(), ORIGIN, &file).unwrap();
+        let enrolled = env.enroll(&env.origin(), &file).unwrap();
+        assert_eq!(enrolled["core_id"], CORE_B);
+        env.w().execs.clear();
+        env
+    }
+    /// A new pairing key file in the origin's scratch space.
+    fn keygen(&self, name: &str) -> PathBuf {
+        let file = self.a.path().join(name);
+        remote::keygen(&file).unwrap();
+        file
+    }
+    fn enroll(&self, ctx: &Ctx, file: &Path) -> Result<Value> {
+        remote::enroll(ctx, MACHINE, Path::new("/path/to/kit-coord"), self.b.path(), file)
+    }
+    /// Both machines, the host listing this origin, nothing paired yet.
+    fn unpaired() -> Env {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let work = std::fs::canonicalize(b.path()).unwrap().join("work");
@@ -596,24 +606,13 @@ impl Env {
             after_run: None,
             pid: std::process::id(),
         };
-        let env = Env {
+        Env {
             world: Arc::new(Mutex::new(world)),
             a,
             b,
             repo,
             clock: Arc::new(AtomicU64::new(NOW)),
-        };
-        let ctx = env.origin();
-        let enrolled = remote::enroll(
-            &ctx,
-            MACHINE,
-            Path::new("/path/to/kit-coord"),
-            env.b.path(),
-        )
-        .unwrap();
-        assert_eq!(enrolled["core_id"], CORE_B);
-        env.w().execs.clear();
-        env
+        }
     }
     fn w(&self) -> std::sync::MutexGuard<'_, World> {
         self.world.lock().unwrap()
@@ -1762,7 +1761,9 @@ fn a_retargeted_alias_receives_nothing() {
     assert!(w.execs.is_empty(), "{:?}", w.execs);
     assert!(w.host_calls.is_empty());
     drop(w);
-    assert!(!CoordPaths::new(env.b.path()).dir.join("remote").exists());
+    // Enrolment's signed hello left only the nonce log; no task records.
+    let remote_dir = CoordPaths::new(env.b.path()).dir.join("remote");
+    assert_eq!(walk(&remote_dir), [remote_dir.join(ORIGIN)]);
     assert!(env.journal(&ctx).iter().all(|k| k != "task.placed"));
 }
 
@@ -2169,7 +2170,7 @@ fn a_hard_linked_or_fifo_designated_result_is_refused() {
 
 /// Reachability before every mutation: an unreachable or retargeted host
 /// receives no send, seal, close, release kill or forget, and enrolment
-/// pushes no key.
+/// installs no key.
 #[test]
 fn every_mutation_needs_the_pinned_host_connected() {
     let env = Env::new();
@@ -2199,22 +2200,15 @@ fn every_mutation_needs_the_pinned_host_connected() {
         assert!(w.sends.is_empty());
         assert!(w.host_calls.iter().all(|c| !c.starts_with("kill")));
     }
-    // Enrolment pushes a key only to a connected machine.
-    let other = Env::new();
-    let octx = other.origin();
-    std::fs::remove_file(remote::origin_key_path(&octx.paths, MACHINE)).unwrap();
-    std::fs::remove_file(remote::Machines::path(&octx.paths)).unwrap();
+    // Enrolment installs no key unless the machine is connected.
+    let other = Env::unpaired();
+    let file = other.keygen("pair.key");
+    host::pair(&other.host(), ORIGIN, &file).unwrap();
     other.w().machine_state = "unreachable".into();
-    let err = remote::enroll(&octx, MACHINE, Path::new("/path/to/kit-coord"), other.b.path())
-        .unwrap_err();
+    let err = other.enroll(&other.origin(), &file).unwrap_err();
     assert_eq!(code(&err), "remote_unreachable");
-    assert!(!remote::origin_key_path(&octx.paths, MACHINE).exists());
-    // And never replaces a key the host already holds.
-    other.w().machine_state = "connected".into();
-    let err = remote::enroll(&octx, MACHINE, Path::new("/path/to/kit-coord"), other.b.path())
-        .unwrap_err();
-    assert_eq!(code(&err), "remote_enroll_refused");
-    assert!(!remote::origin_key_path(&octx.paths, MACHINE).exists());
+    assert!(!remote::origin_key_path(&other.origin().paths, MACHINE).exists());
+    assert!(other.w().execs.is_empty());
 }
 
 #[test]
@@ -2352,4 +2346,132 @@ fn drain_fetches_large_attachments_in_checked_chunks() {
     assert_eq!(std::fs::read(stored).unwrap(), bytes);
     assert_eq!(atts[1].mode, AttachmentMode::Ref);
     assert_eq!(atts[1].reason.as_deref(), Some("exceeds_stage_limit"));
+}
+
+/// Finding 1: no request through `remote serve` installs a key. A listed
+/// origin with an empty key slot stays unpaired whatever it sends, the old
+/// bootstrap request included.
+#[test]
+fn no_key_is_installed_through_remote_serve() {
+    let env = Env::unpaired();
+    let hctx = env.host();
+    let claimed = Key::generate().unwrap();
+    let now = remote_now();
+    for verb in ["accept-origin", "pair", "hello", "unpair"] {
+        let input = request(&claimed, ORIGIN, CORE_B, verb, now, claimed.bytes());
+        let answer = host::serve(&hctx, None, &input);
+        assert_eq!(answer.exit, 3, "{verb}");
+        assert_eq!(answer.reply["error"]["code"], "remote_unauthenticated");
+    }
+    assert!(!hctx.paths.dir.join("origin-keys").exists());
+    // The person pairs on the host; a request signed with the claimed key
+    // still fails, one with the paired key passes.
+    let file = env.keygen("pair.key");
+    host::pair(&hctx, ORIGIN, &file).unwrap();
+    let answer = host::serve(&hctx, None, &request(&claimed, ORIGIN, CORE_B, "hello", now, b""));
+    assert_eq!(answer.reply["error"]["code"], "remote_unauthenticated");
+    let paired = remote::read_pairing_file(&file).unwrap();
+    let answer = host::serve(&hctx, None, &request(&paired, ORIGIN, CORE_B, "hello", now, b""));
+    assert_eq!(answer.exit, 0);
+}
+
+/// Finding 1: enrolment proves the pairing with a signed `hello` before it
+/// writes anything; a host paired with no key or another key leaves no key
+/// or configuration on either side, and the error says how to pair.
+#[test]
+fn enrolment_needs_the_same_key_paired_on_the_host() {
+    let env = Env::unpaired();
+    let (ctx, hctx) = (env.origin(), env.host());
+    let file = env.keygen("pair.key");
+    let secret = remote::hex(&std::fs::read(&file).unwrap());
+    let unenrolled = || {
+        assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
+        assert!(!remote::Machines::path(&ctx.paths).exists());
+    };
+    let err = env.enroll(&ctx, &file).unwrap_err();
+    assert_eq!(code(&err), "remote_not_enrolled", "{err:#}");
+    let message = format!("{err:#}");
+    let pair = format!(
+        "`/path/to/kit-coord --data-dir {} remote pair --origin {ORIGIN} --key-file {}`",
+        env.b.path().display(),
+        file.display()
+    );
+    assert!(message.contains(&pair), "{message}");
+    assert!(!message.contains(&secret));
+    unenrolled();
+    assert!(!remote::host_key_path(&hctx.paths, ORIGIN).exists());
+    // The host holds another key: the signed hello fails cleanly.
+    let other = env.keygen("other.key");
+    host::pair(&hctx, ORIGIN, &other).unwrap();
+    let err = env.enroll(&ctx, &file).unwrap_err();
+    assert_eq!(code(&err), "remote_not_enrolled", "{err:#}");
+    unenrolled();
+    // The same file on both sides pairs them, and placement works.
+    let enrolled = env.enroll(&ctx, &other).unwrap();
+    let key = remote::read_pairing_file(&other).unwrap();
+    assert_eq!(enrolled["fingerprint"], key.fingerprint());
+    assert_eq!(
+        remote::load_key(&remote::origin_key_path(&ctx.paths, MACHINE))
+            .unwrap()
+            .unwrap()
+            .bytes(),
+        key.bytes()
+    );
+    env.started(&ctx);
+    assert_eq!(env.runs(), 1);
+}
+
+/// Finding 1: `remote pair` installs a key only for a listed origin with an
+/// empty slot, from a private regular file; `machines keygen` never
+/// replaces a path or follows a link.
+#[test]
+fn remote_pair_refuses_unlisted_origins_existing_keys_and_insecure_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let hctx = env.host();
+    let file = env.keygen("next.key");
+    let err = host::pair(&hctx, "core-z", &file).unwrap_err();
+    assert_eq!(code(&err), "remote_not_enrolled");
+    assert!(!remote::host_key_path(&hctx.paths, "core-z").exists());
+    let slot = remote::host_key_path(&hctx.paths, ORIGIN);
+    let before = std::fs::read(&slot).unwrap();
+    assert_eq!(code(&host::pair(&hctx, ORIGIN, &file).unwrap_err()), "remote_key_exists");
+    assert_eq!(std::fs::read(&slot).unwrap(), before);
+    // core-c is listed and unpaired.
+    let link = env.a.path().join("link.key");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert_eq!(code(&host::pair(&hctx, "core-c", &link).unwrap_err()), "remote_key_insecure");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(code(&host::pair(&hctx, "core-c", &file).unwrap_err()), "remote_key_insecure");
+    assert!(!remote::host_key_path(&hctx.paths, "core-c").exists());
+    assert_eq!(code(&remote::keygen(&file).unwrap_err()), "remote_key_exists");
+    let dangling = env.a.path().join("dangling.key");
+    std::os::unix::fs::symlink(env.a.path().join("nowhere"), &dangling).unwrap();
+    assert_eq!(code(&remote::keygen(&dangling).unwrap_err()), "remote_key_exists");
+    assert!(!env.a.path().join("nowhere").exists());
+}
+
+/// Unenrolment is a signed request: the host forgets the origin's key once
+/// it holds no task records, then the origin forgets the machine and its key,
+/// and the same pairing file can pair them again.
+#[test]
+fn unenrolment_removes_both_keys_over_the_signed_channel() {
+    let busy = Env::new();
+    let ctx = busy.origin();
+    busy.started(&ctx);
+    let err = remote::unenroll(&ctx, MACHINE).unwrap_err();
+    assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
+    assert!(remote::host_key_path(&busy.host().paths, ORIGIN).exists());
+    assert!(remote::origin_key_path(&ctx.paths, MACHINE).exists());
+
+    let env = Env::new();
+    let (ctx, hctx) = (env.origin(), env.host());
+    remote::unenroll(&ctx, MACHINE).unwrap();
+    assert_eq!(env.w().execs, ["unpair"]);
+    assert!(!remote::host_key_path(&hctx.paths, ORIGIN).exists());
+    assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
+    assert!(remote::Machines::load(&ctx.paths).unwrap().machines.is_empty());
+    let file = env.a.path().join("pair.key");
+    host::pair(&hctx, ORIGIN, &file).unwrap();
+    env.enroll(&ctx, &file).unwrap();
 }

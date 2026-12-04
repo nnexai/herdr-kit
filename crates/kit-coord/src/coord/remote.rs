@@ -232,12 +232,9 @@ fn key_dir(dir: &Path, create: bool) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
-/// The key at `path`; `None` when it does not exist.
-pub fn load_key(path: &Path) -> Result<Option<Key>> {
-    let dir = path.parent().context("key path has no directory")?;
-    if !key_dir(dir, false)? {
-        return Ok(None);
-    }
+/// The key in the regular file at `path`: ours, mode 0600, one link, never a
+/// link itself; `None` when it does not exist.
+fn read_key_file(path: &Path) -> Result<Option<Key>> {
     let m = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -254,13 +251,27 @@ pub fn load_key(path: &Path) -> Result<Option<Key>> {
         .map(Some)
         .ok_or_else(|| insecure(path, "not a key"))
 }
-/// Store a new key; an existing file is refused, never replaced.
-pub fn store_new_key(path: &Path, key: &Key) -> Result<()> {
+/// The key at `path`; `None` when it does not exist.
+pub fn load_key(path: &Path) -> Result<Option<Key>> {
     let dir = path.parent().context("key path has no directory")?;
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
+    if !key_dir(dir, false)? {
+        return Ok(None);
     }
-    key_dir(dir, true)?;
+    read_key_file(path)
+}
+/// The pairing key in a file the person made with `machines keygen` and
+/// moved here, under the same rules as an installed key.
+pub fn read_pairing_file(path: &Path) -> Result<Key> {
+    read_key_file(path)?.ok_or_else(|| {
+        error::refused(
+            "invalid_request",
+            format!("{}: no such pairing key file", path.display()),
+        )
+    })
+}
+/// Write `key` to a new file with mode 0600; an existing path, a link
+/// included, is refused, never replaced.
+fn create_key_file(path: &Path, key: &Key) -> Result<()> {
     let mut file = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -278,8 +289,32 @@ pub fn store_new_key(path: &Path, key: &Key) -> Result<()> {
     };
     file.write_all(key.bytes())?;
     file.sync_all()?;
+    Ok(())
+}
+/// Store a new key; an existing file is refused, never replaced.
+pub fn store_new_key(path: &Path, key: &Key) -> Result<()> {
+    let dir = path.parent().context("key path has no directory")?;
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    key_dir(dir, true)?;
+    create_key_file(path, key)?;
     fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+/// Remove an installed key.
+pub fn remove_key(path: &Path) -> Result<()> {
+    fs::remove_file(path)?;
+    fs::File::open(path.parent().context("key path has no directory")?)?.sync_all()?;
+    Ok(())
+}
+/// `kit-coord machines keygen`: a new random pairing key in a new file only
+/// this user can read. The person moves it to the host and names it in
+/// `remote pair` there and `machines enroll` here; only its fingerprint is shown.
+pub fn keygen(file: &Path) -> Result<Value> {
+    let key = Key::generate()?;
+    create_key_file(file, &key)?;
+    Ok(json!({ "file": file, "fingerprint": key.fingerprint() }))
 }
 
 /// The signed header of one request; its MAC covers exactly these fields
@@ -380,6 +415,7 @@ const PASSED_ON: &[&str] = &[
     "incarnation_mismatch",
     "outbox_not_empty",
     "terminal_live",
+    "remote_tasks_remain",
     "invalid_request",
 ];
 /// A host refusal as this coordinator's own refusal.
@@ -731,10 +767,18 @@ pub struct HelloRole {
 }
 
 /// `kit-coord machines enroll`: pair this coordinator with a machine whose
-/// host operator already added this origin to its `delegate.json`. The key
-/// is generated here, handed to the host over the machine link addressed by
-/// its core id, and never replaced on either side.
-pub fn enroll(ctx: &Ctx, machine: &str, host_cli: &Path, host_data_dir: &Path) -> Result<Value> {
+/// host operator listed this origin in its `delegate.json` and installed the
+/// pairing key from `key_file` with `remote pair`. The key is installed here
+/// only if absent, and the pairing is proven by a signed `hello` to the
+/// pinned core before `machines.json` names the machine; on any failure the
+/// key installed here is removed again and nothing is written.
+pub fn enroll(
+    ctx: &Ctx,
+    machine: &str,
+    host_cli: &Path,
+    host_data_dir: &Path,
+    key_file: &Path,
+) -> Result<Value> {
     if !valid_component(machine) {
         return Err(error::refused("invalid_request", "invalid machine name"));
     }
@@ -771,70 +815,58 @@ pub fn enroll(ctx: &Ctx, machine: &str, host_cli: &Path, host_data_dir: &Path) -
         .filter(|id| valid_component(id))
         .ok_or_else(|| error::refused("remote_unreachable", "machine reports no core id"))?;
     let origin = ctx.hc.core()?.id;
+    let key = read_pairing_file(key_file)?;
     let path = origin_key_path(&ctx.paths, machine);
     ctx.paths.ensure()?;
-    let key = Key::generate()?;
     store_new_key(&path, &key)?;
-    let argv = vec![
-        host_cli.to_string_lossy().into_owned(),
-        "--data-dir".into(),
-        host_data_dir.to_string_lossy().into_owned(),
-        "remote".into(),
-        "accept-origin".into(),
-        "--origin".into(),
-        origin.clone(),
-    ];
-    let reply = ctx
-        .hc
-        .executor()
-        .exec(&core_id, &argv, Some(key.bytes()), EXEC_SECS);
-    let accepted = reply.and_then(|r| {
-        ensure!(!r.timed_out && !r.truncated, "accept-origin did not complete");
-        let v: Value = serde_json::from_slice(&r.stdout).context("invalid accept-origin reply")?;
-        Ok(v)
-    });
-    let value = match accepted {
-        Ok(v) => v,
-        Err(e) => {
-            return Err(error::refused(
-                "remote_enroll_unconfirmed",
-                format!(
-                    "the host may or may not hold the key (fingerprint {}): {e:#}; check its origin-keys before retrying",
-                    key.fingerprint()
-                ),
-            ));
-        }
+    let enrolled = Enrolled {
+        core_id: core_id.clone(),
+        cli: vec![
+            host_cli.to_string_lossy().into_owned(),
+            "--data-dir".into(),
+            host_data_dir.to_string_lossy().into_owned(),
+        ],
     };
-    if let Some(err) = value.get("error") {
-        // The host refused and stored nothing: this key is useless.
-        let _ = fs::remove_file(&path);
-        return Err(error::refused(
-            "remote_enroll_refused",
-            format!(
-                "{machine} refused: {}",
-                err["message"].as_str().unwrap_or("unknown reason")
+    let paired = Host::pinned(ctx, machine, &enrolled, &reach)
+        .and_then(|host| host.hello())
+        .and_then(|_| {
+            machines.machines.insert(machine.to_owned(), enrolled.clone());
+            machines.save(&ctx.paths)
+        });
+    if let Err(e) = paired {
+        let _ = remove_key(&path);
+        let (code, exit) = error::exit_of(&e);
+        let mut pair = enrolled.cli;
+        pair.extend(["remote", "pair", "--origin", &origin, "--key-file"].map(str::to_owned));
+        pair.push(key_file.to_string_lossy().into_owned());
+        return Err(error::CoordError {
+            code,
+            message: format!(
+                "{e:#}; {machine} must hold the same pairing key: copy the key file there and run `{}`",
+                super::shell_join(&pair)
             ),
-        ));
+            exit,
+        }
+        .into());
     }
-    if value["fingerprint"].as_str() != Some(key.fingerprint().as_str()) {
-        return Err(error::refused(
-            "remote_enroll_unconfirmed",
-            "the host reported another key fingerprint",
-        ));
-    }
-    machines.machines.insert(
-        machine.to_owned(),
-        Enrolled {
-            core_id: core_id.clone(),
-            cli: argv[..3].to_vec(),
-        },
-    );
-    machines.save(&ctx.paths)?;
     Ok(json!({
         "machine": machine,
         "core_id": core_id,
         "fingerprint": key.fingerprint(),
     }))
+}
+
+/// `kit-coord machines unenroll`: the host forgets this origin's key on a
+/// signed request once it holds no records of its tasks, then this
+/// coordinator forgets the machine and its own key.
+pub fn unenroll(ctx: &Ctx, machine: &str) -> Result<Value> {
+    let mut machines = Machines::load(&ctx.paths)?;
+    let host = Host::pin(ctx, machine)?;
+    host.call("unpair", &[], None).map_err(passed_on)?;
+    machines.machines.remove(machine);
+    machines.save(&ctx.paths)?;
+    remove_key(&origin_key_path(&ctx.paths, machine))?;
+    Ok(json!({ "machine": machine, "unenrolled": true }))
 }
 
 #[cfg(test)]

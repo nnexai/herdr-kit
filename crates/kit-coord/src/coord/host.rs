@@ -50,7 +50,7 @@ const NONCE_TTL_MS: u64 = 2 * MAX_SKEW_MS;
 /// The verbs `serve` knows.
 const VERBS: &[&str] = &[
     "hello", "prepare", "launch", "verify", "kill", "session", "drain", "blob", "ack", "seal",
-    "forget",
+    "forget", "unpair",
 ];
 
 fn refuse(code: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -547,30 +547,35 @@ fn dispatch(s: &Served<'_>, core: &CoreInfo, h: &Header, body: &[u8]) -> Result<
         "ack" => ack(s, &task()?, num("upto")?),
         "seal" => seal(s, &task()?),
         "forget" => forget(s, &task()?, h.args.get("discard").is_some_and(|d| d == "1")),
+        "unpair" => unpair(s),
         _ => Err(refuse("invalid_request", "unknown verb")),
     }
 }
 
-/// `remote accept-origin`: store the key of an origin the host operator
-/// already listed in delegate.json. An existing key is never replaced, and
-/// only the fingerprint is returned.
-pub fn accept_origin(
-    ctx: &Ctx,
-    terminal: Option<&str>,
-    origin: &str,
-    input: &[u8],
-) -> Result<Value> {
-    if terminal.is_some() {
-        return Err(refuse(
-            "remote_from_terminal",
-            "an origin is accepted only through hc exec",
-        ));
-    }
+/// `remote pair`: the person, on this host, installs the pairing key of an
+/// origin listed in delegate.json from a file they brought here. An existing
+/// key is never replaced, and only the fingerprint is shown. No `serve` verb
+/// creates or replaces a key.
+pub fn pair(ctx: &Ctx, origin: &str, key_file: &Path) -> Result<Value> {
     Served::new(ctx, origin)?;
-    let key = Key::from_bytes(input).ok_or_else(|| refuse("invalid_request", "not a key"))?;
+    let key = remote::read_pairing_file(key_file)?;
     ctx.paths.ensure()?;
     remote::store_new_key(&remote::host_key_path(&ctx.paths, origin), &key)?;
-    Ok(json!({ "fingerprint": key.fingerprint() }))
+    Ok(json!({ "origin": origin, "fingerprint": key.fingerprint() }))
+}
+
+/// `unpair`: forget this origin's key once no task of it has records here.
+fn unpair(s: &Served<'_>) -> Result<Value> {
+    for entry in fs::read_dir(s.root())? {
+        if entry?.file_type()?.is_dir() {
+            return Err(refuse(
+                "remote_tasks_remain",
+                "this host still holds records of the origin's tasks",
+            ));
+        }
+    }
+    remote::remove_key(&remote::host_key_path(&s.ctx.paths, &s.id))?;
+    Ok(json!({ "unpaired": true }))
 }
 
 fn hello(s: &Served<'_>, core: &CoreInfo) -> Result<Value> {

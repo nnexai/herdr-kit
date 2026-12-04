@@ -229,8 +229,7 @@ pub enum CoordCommand {
     },
     /// Run the coordinator watcher in the foreground.
     Watch,
-    /// Serve an enrolled origin as its delegate host; that origin calls it through `hc exec`.
-    #[command(hide = true)]
+    /// Pair this machine, as a delegate host, with an origin coordinator.
     Remote(RemoteArgs),
     /// Pair this coordinator with delegate host machines.
     Machines {
@@ -241,8 +240,15 @@ pub enum CoordCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MachinesCommand {
+    /// Write a new random pairing key to a new file (mode 0600). Move it to
+    /// the host yourself, for example with `scp`; only its fingerprint is shown.
+    Keygen {
+        /// The file to create; an existing path is refused.
+        file: PathBuf,
+    },
     /// Enroll a Herdr machine as a delegate host. Its operator must first add
-    /// this coordinator to the host's delegate.json.
+    /// this coordinator to the host's delegate.json and run `remote pair`
+    /// there with the same key file.
     Enroll {
         /// The Herdr machine name, as `hc machine ls` shows it.
         name: String,
@@ -253,6 +259,15 @@ pub enum MachinesCommand {
         /// The absolute data directory kit-coord uses on the host.
         #[arg(long)]
         host_data_dir: PathBuf,
+        /// The pairing key file from `machines keygen`.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Unenroll a machine: it forgets this coordinator's key, then this
+    /// coordinator forgets the machine and its own key.
+    Unenroll {
+        /// The enrolled machine name.
+        name: String,
     },
 }
 
@@ -264,12 +279,18 @@ pub struct RemoteArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteVerb {
-    /// Answer one signed request read from standard input.
+    /// Answer one signed request of an enrolled origin read from standard input.
+    #[command(hide = true)]
     Serve,
-    /// Store the pairing key of an origin already listed in delegate.json; the key is on stdin.
-    AcceptOrigin {
+    /// Install the pairing key of an origin already listed in delegate.json
+    /// from the key file its person made with `machines keygen`.
+    Pair {
+        /// The origin's Herdr core id.
         #[arg(long)]
         origin: String,
+        /// The pairing key file, mode 0600.
+        #[arg(long)]
+        key_file: PathBuf,
     },
 }
 

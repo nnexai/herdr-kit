@@ -184,7 +184,10 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
     let mut ctx = Ctx::new(root)?;
     ctx.cause = args.cause;
     let cmd = args.command;
-    if let C::Remote(remote) = &cmd {
+    if let C::Remote(cli::RemoteArgs {
+        verb: cli::RemoteVerb::Serve,
+    }) = &cmd
+    {
         // A host verb answers with exactly one JSON object on stdout.
         let terminal = std::env::var("HC_TERMINAL_ID")
             .ok()
@@ -192,21 +195,8 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
         let limit = (remote::MAX_HEADER + remote::MAX_BODY + 2) as u64;
         let mut input = Vec::new();
         std::io::stdin().take(limit).read_to_end(&mut input)?;
-        return Ok(match &remote.verb {
-            cli::RemoteVerb::Serve => {
-                let answer = host::serve(&ctx, terminal.as_deref(), &input);
-                Output::Exit(answer.reply, answer.exit)
-            }
-            cli::RemoteVerb::AcceptOrigin { origin } => {
-                match host::accept_origin(&ctx, terminal.as_deref(), origin, &input) {
-                    Ok(value) => Output::Json(value),
-                    Err(e) => {
-                        let (code, exit) = error::exit_of(&e);
-                        Output::Exit(kit_core::error::json(&e, code), exit)
-                    }
-                }
-            }
-        });
+        let answer = host::serve(&ctx, terminal.as_deref(), &input);
+        return Ok(Output::Exit(answer.reply, answer.exit));
     }
     let read_only = matches!(
         &cmd,
@@ -276,6 +266,7 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
             | C::Config { .. }
             | C::Say { .. }
             | C::Machines { .. }
+            | C::Remote(_)
             | C::Artifacts {
                 command:
                     ArtifactsCommand::Open { .. }
@@ -565,15 +556,20 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
             command: ConfigCommand::Set { key, value },
         } => place::config_set(&ctx, &caller, &key, &value)?,
         C::Stats { since, .. } => place::stats(&ctx, since.as_deref())?,
-        C::Remote(_) => unreachable!("served before caller resolution"),
-        C::Machines {
-            command:
-                cli::MachinesCommand::Enroll {
-                    name,
-                    host_cli,
-                    host_data_dir,
-                },
-        } => remote::enroll(&ctx, &name, &host_cli, &host_data_dir)?,
+        C::Remote(args) => match args.verb {
+            cli::RemoteVerb::Pair { origin, key_file } => host::pair(&ctx, &origin, &key_file)?,
+            cli::RemoteVerb::Serve => unreachable!("served before caller resolution"),
+        },
+        C::Machines { command } => match command {
+            cli::MachinesCommand::Keygen { file } => remote::keygen(&file)?,
+            cli::MachinesCommand::Enroll {
+                name,
+                host_cli,
+                host_data_dir,
+                key_file,
+            } => remote::enroll(&ctx, &name, &host_cli, &host_data_dir, &key_file)?,
+            cli::MachinesCommand::Unenroll { name } => remote::unenroll(&ctx, &name)?,
+        },
     };
     Ok(Output::Json(value))
 }
