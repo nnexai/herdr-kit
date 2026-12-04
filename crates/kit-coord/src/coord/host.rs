@@ -30,7 +30,7 @@ use super::ids::{TaskId, WsId};
 use super::kinds::{Checkout, SessionMode, SessionRef};
 use super::paths::CoordPaths;
 use super::remote::{
-    self, Delegation, Header, HostIncarnation, Key, MAX_BODY, MAX_CHUNK, MAX_HEADER, MAX_REPLY,
+    self, Delegation, Header, HostIncarnation, MAX_BODY, MAX_CHUNK, MAX_HEADER, MAX_REPLY,
     MAX_SKEW_MS, Origin, PROTOCOL, sha256_hex,
 };
 use super::role::{self, Role};
