@@ -84,6 +84,9 @@ struct World {
     after_run: Option<Box<dyn Fn() + Send>>,
     /// An exec of one verb that waits on its gate.
     hold: Option<Hold>,
+    /// Further names `hc machine ls` reports for core B. Real Herdr forbids
+    /// two names for one core; tests use them for the origin's map alone.
+    aliases: Vec<String>,
     pid: u32,
 }
 type Shared = Arc<Mutex<World>>;
@@ -411,11 +414,17 @@ impl Hc for OriginHc {
     }
     fn machines(&self) -> Result<Vec<MachineInfo>> {
         let w = self.world.lock().unwrap();
-        Ok(vec![MachineInfo {
+        let mut machines = vec![MachineInfo {
             name: MACHINE.into(),
             id: Some(w.machine_id.clone()),
             state: w.machine_state.clone(),
-        }])
+        }];
+        machines.extend(w.aliases.iter().map(|name| MachineInfo {
+            name: name.clone(),
+            id: Some(w.machine_id.clone()),
+            state: w.machine_state.clone(),
+        }));
+        Ok(machines)
     }
     fn core(&self) -> Result<CoreInfo> {
         Ok(CoreInfo {
@@ -600,6 +609,7 @@ impl Env {
             send_error: None,
             stall: None,
             hold: None,
+            aliases: Vec::new(),
             app_down: false,
             fg_pending: 0,
             fg_foreign: false,
@@ -1873,9 +1883,10 @@ fn rung_two_needs_the_adopted_space_on_its_core() {
     env.w().spaces[0] = space;
     // The alias is enrolled again, on another core that shows the same Space.
     let enrol = |core: &str| {
-        let mut machines = remote::Machines::load(&ctx.paths).unwrap();
-        machines.machines.get_mut(MACHINE).unwrap().core_id = core.into();
-        machines.save(&ctx.paths).unwrap();
+        remote::Machines::update(&ctx.paths, |machines| {
+            machines.get_mut(MACHINE).unwrap().core_id = core.into();
+        })
+        .unwrap();
         let mut w = env.w();
         w.machine_id = core.into();
         w.core_b = core.into();
@@ -2720,6 +2731,37 @@ fn a_signed_unpair_never_removes_a_newer_pairing() {
     host::unpair(&hctx, ORIGIN).unwrap();
     assert!(!slot.exists());
     assert_eq!(code(&host::unpair(&hctx, ORIGIN).unwrap_err()), "remote_not_enrolled");
+}
+
+/// t11 finding 2: enrolments and unenrolments of different machines never
+/// undo each other's change to the origin's machine map.
+#[test]
+fn enrolment_and_unenrolment_of_two_machines_keep_each_other() {
+    let env = Env::new();
+    let ctx = env.origin();
+    env.w().aliases.push("host-c".into());
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "unpair",
+        served: false,
+        gate: gate.clone(),
+    });
+    let file = env.a.path().join("pair.key");
+    let unenrolled = std::thread::scope(|scope| {
+        let unenroll =
+            scope.spawn(|| remote::unenroll(&env.origin(), &person().actor(), MACHINE, false));
+        wait_until("the unpair", || env.w().execs.iter().any(|v| v == "unpair"));
+        let host_cli = Path::new("/path/to/kit-coord");
+        remote::enroll(&ctx, "host-c", host_cli, env.b.path(), &file).unwrap();
+        release(&gate);
+        unenroll.join().unwrap()
+    });
+    unenrolled.unwrap();
+    let machines = remote::Machines::load(&ctx.paths).unwrap().machines;
+    assert_eq!(machines.keys().collect::<Vec<_>>(), ["host-c"]);
+    assert_eq!(machines["host-c"].core_id, CORE_B);
+    assert!(remote::origin_key_path(&ctx.paths, "host-c").exists());
+    assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
 }
 
 /// Finding 1: a close while the link is down, then cleanup on reconnect,

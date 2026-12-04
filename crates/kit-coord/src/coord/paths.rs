@@ -138,13 +138,11 @@ impl CoordPaths {
         no_links(&dir, SymlinkMessage::WithPath)?;
         Ok(dir)
     }
-    /// The pairing of `name`, a machine on the origin or an origin core id on
-    /// a host: shared while a start or an authenticated host request relies on
-    /// it, exclusive while it is removed. Acquire before the journal lock or a
-    /// host task lock; waits up to ten seconds.
-    pub fn pairing_lock(&self, name: &str, exclusive: bool) -> Result<fs::File> {
+    /// The advisory lock `locks/<file>`, shared or exclusive, waiting up to
+    /// ten seconds; still busy then, it is `code`.
+    fn lock(&self, file: &str, exclusive: bool, code: &'static str, what: &str) -> Result<fs::File> {
         use fs2::FileExt;
-        let path = self.locks_dir()?.join(format!("pairing-{name}"));
+        let path = self.locks_dir()?.join(file);
         no_links(&path, SymlinkMessage::WithPath)?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -164,13 +162,27 @@ impl CoordPaths {
                     std::thread::sleep(Duration::from_millis(20))
                 }
                 Err(e) => {
-                    return Err(super::error::not_ready(
-                        "pairing_busy",
-                        format!("{name}'s pairing is busy: {e}"),
-                    ));
+                    return Err(super::error::not_ready(code, format!("{what} is busy: {e}")));
                 }
             }
         }
+    }
+    /// The pairing of `name`, a machine on the origin or an origin core id on
+    /// a host: shared while a start or an authenticated host request relies on
+    /// it, exclusive while it is removed. Acquire before the machine map's
+    /// lock, the journal lock or a host task lock.
+    pub fn pairing_lock(&self, name: &str, exclusive: bool) -> Result<fs::File> {
+        self.lock(
+            &format!("pairing-{name}"),
+            exclusive,
+            "pairing_busy",
+            &format!("{name}'s pairing"),
+        )
+    }
+    /// The origin's machine map, held exclusively while it is reloaded,
+    /// changed and saved. Acquire after a pairing lock, before the journal lock.
+    pub fn machines_lock(&self) -> Result<fs::File> {
+        self.lock("machines", true, "lock_busy", "the machine map")
     }
 }
 

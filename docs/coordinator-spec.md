@@ -797,6 +797,20 @@ an unenrolment holds the machine's pairing lock throughout and checks for
 open tasks once under it, and a start holds it shared from its pin through
 `hello` to the journal reservation of its task.
 
+**Who writes credentials and configuration.** Only these commands do:
+`machines enroll` adds the machine to the origin's `machines.json` and
+stores `remote-keys/<machine>.key` (removed again on failure); `machines
+unenroll` removes both. On a host `remote pair` stores
+`origin-keys/<origin>.key`, and the signed `unpair` or `remote unpair`
+removes it; `delegate.json` and the roles are the person's, edited by hand.
+`machines.json` is shared by all machines, so enrolment and unenrolment
+change it only under its own lock, reloading it and changing just their own
+entry: changes for different machines never undo each other. Enrolment, its
+rollback included, holds the machine's pairing lock exclusively like
+unenrolment, so the two never interleave for one name. Locks are always
+taken in this order: a machine's pairing, the machine map, the journal; on a
+host the origin's pairing, a task's lock, the nonce log.
+
 **Pairing generations.** On a host a pairing is its installed key: a re-pair
 with byte-identical key material is the same pairing, any other key a new
 one. Every authenticated request, `unpair` included, acts under the

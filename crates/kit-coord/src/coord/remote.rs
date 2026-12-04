@@ -107,11 +107,15 @@ impl Machines {
         }
         Ok(machines)
     }
-    pub fn save(&self, paths: &CoordPaths) -> Result<()> {
-        paths.ensure()?;
+    /// Change the map under its lock: reload it, apply `f` to the fresh
+    /// map and save it atomically. Nothing else writes `machines.json`.
+    pub fn update(paths: &CoordPaths, f: impl FnOnce(&mut BTreeMap<String, Enrolled>)) -> Result<()> {
+        let _lock = paths.machines_lock()?;
+        let mut machines = Self::load(paths)?;
+        f(&mut machines.machines);
         write_atomic(
             &Self::path(paths),
-            &serde_json::to_vec_pretty(self)?,
+            &serde_json::to_vec_pretty(&machines)?,
             SymlinkMessage::WithPath,
         )
     }
@@ -791,8 +795,10 @@ pub fn enroll(
             "--host-cli and --host-data-dir must be absolute paths on the host",
         ));
     }
-    let mut machines = Machines::load(&ctx.paths)?;
-    if machines.machines.contains_key(machine) {
+    // Held for the whole enrolment, its rollback included, so an
+    // unenrolment of the same alias never interleaves with it.
+    let _pairing = ctx.paths.pairing_lock(machine, true)?;
+    if Machines::load(&ctx.paths)?.machines.contains_key(machine) {
         return Err(error::refused(
             "remote_key_exists",
             format!("{machine} is already enrolled; unenroll it first"),
@@ -832,8 +838,9 @@ pub fn enroll(
     let paired = Host::pinned(ctx, machine, &enrolled, &reach)
         .and_then(|host| host.hello())
         .and_then(|_| {
-            machines.machines.insert(machine.to_owned(), enrolled.clone());
-            machines.save(&ctx.paths)
+            Machines::update(&ctx.paths, |machines| {
+                machines.insert(machine.to_owned(), enrolled.clone());
+            })
         });
     if let Err(e) = paired {
         let _ = remove_key(&path);
@@ -878,8 +885,7 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         return Err(not_enrolled());
     }
     let _pairing = ctx.paths.pairing_lock(machine, true)?;
-    let mut machines = Machines::load(&ctx.paths)?;
-    if !machines.machines.contains_key(machine) {
+    if !Machines::load(&ctx.paths)?.machines.contains_key(machine) {
         return Err(not_enrolled());
     }
     let on_machine = |t: &&Task| t.host.as_ref().is_some_and(|h| h.machine == machine);
@@ -948,8 +954,9 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
     }
     lock.append(actor, ctx.now(), items)?;
     drop(lock);
-    machines.machines.remove(machine);
-    machines.save(&ctx.paths)?;
+    Machines::update(&ctx.paths, |machines| {
+        machines.remove(machine);
+    })?;
     remove_key(&origin_key_path(&ctx.paths, machine))?;
     Ok(json!({ "machine": machine, "unenrolled": true }))
 }
