@@ -91,6 +91,10 @@ pub struct Launched {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Sealed {
     final_seq: u64,
+    /// `forget` accepted the task's removal: its outbox was empty or
+    /// discarded and its launch's outcome proven; a retry removes what is
+    /// left.
+    forgotten: bool,
 }
 /// `dispatched.json`: when, and in which boot of this host, a launch of the
 /// task was handed to hc.
@@ -1278,6 +1282,7 @@ fn sealed_locked(s: &Served<'_>, task: &TaskId) -> Result<Sealed> {
     ensure_dir_private(&dir)?;
     let sealed = Sealed {
         final_seq: s.published_through(task)?,
+        forgotten: false,
     };
     write_json(&dir.join("sealed.json"), &sealed)?;
     Ok(sealed)
@@ -1340,29 +1345,46 @@ fn status(s: &Served<'_>, task: &TaskId) -> Result<Value> {
 /// proven, and no terminal of the task runs here any more, bound or not: a
 /// revived or replaced agent still works in the person's pane. The task is
 /// sealed first if it is not yet, and the seal stays as its tombstone, so
-/// nothing is ever prepared or launched for it again.
+/// nothing is ever prepared or launched for it again. The seal records the
+/// accepted removal before anything is removed, so a retry of an
+/// interrupted forget needs only that no terminal of the task runs.
 fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
     let _lock = s.lock(task)?;
-    sealed_locked(s, task)?;
-    if !discard && !s.outbox_entries(task)?.is_empty() {
-        return Err(refuse(
-            "outbox_not_empty",
-            "the task still has unacknowledged reports",
-        ));
-    }
-    if let Dispatch::Unsettled = dispatch_outcome(s, task)? {
-        return Err(refuse(
-            "dispatch_unsettled",
-            format!(
-                "a launch of {} was dispatched and its outcome is not proven; its records stay until its pane appears or this host has restarted since the dispatch",
-                task.as_str()
-            ),
-        ));
+    let seal = sealed_locked(s, task)?;
+    if !seal.forgotten {
+        if !discard && !s.outbox_entries(task)?.is_empty() {
+            return Err(refuse(
+                "outbox_not_empty",
+                "the task still has unacknowledged reports",
+            ));
+        }
+        if let Dispatch::Unsettled = dispatch_outcome(s, task)? {
+            return Err(refuse(
+                "dispatch_unsettled",
+                format!(
+                    "a launch of {} was dispatched and its outcome is not proven; its records stay until its pane appears or this host has restarted since the dispatch",
+                    task.as_str()
+                ),
+            ));
+        }
     }
     if s.task_terms(task, false)?.iter().any(Term::live) {
         return Err(refuse("terminal_live", "a terminal of the task is still running"));
     }
     let dir = s.dir(task);
+    if !seal.forgotten {
+        write_json(
+            &dir.join("sealed.json"),
+            &Sealed {
+                final_seq: seal.final_seq,
+                forgotten: true,
+            },
+        )?;
+    }
+    // The committed seal alone decides from here, so the removals need no
+    // order and no sync between them: whichever records a crash or failed
+    // unlink leaves, the retry consults none of them, and every launch stays
+    // refused by the record, the dispatch mark or the seal that is left.
     no_links(&dir, SymlinkMessage::WithPath)?;
     for record in fs::read_dir(&dir)? {
         let record = record?;

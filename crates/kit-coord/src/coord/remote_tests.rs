@@ -3369,6 +3369,16 @@ fn journal_files(ctx: &Ctx) -> BTreeMap<PathBuf, Vec<u8>> {
         .collect()
 }
 
+/// The origin's journal as it was at `before`.
+fn rewind_journal(ctx: &Ctx, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    for path in journal_files(ctx).into_keys() {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in before {
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+
 /// Replays every durable prefix of what was appended to the origin's journal
 /// since `before`: each prefix alone and followed by a torn, newline-less
 /// fragment of the next line, folded afresh, then fresh watcher passes, then
@@ -3400,12 +3410,7 @@ fn every_durable_prefix(
             if torn && k == appended.len() {
                 continue;
             }
-            for path in journal_files(ctx).into_keys() {
-                std::fs::remove_file(path).unwrap();
-            }
-            for (path, bytes) in before {
-                std::fs::write(path, bytes).unwrap();
-            }
+            rewind_journal(ctx, before);
             for (_, path, line) in &appended[..k] {
                 append(path, line);
             }
@@ -4052,4 +4057,245 @@ fn a_workstream_released_before_late_launch_proof_is_retained_until_it_settles()
         assert_eq!(env.runs(), 1, "offline={offline}");
         no_kill_or_rm(&env);
     }
+}
+
+/// A host task directory: every path under it, relative, with its bytes, or
+/// `None` for a directory.
+type Snapshot = BTreeMap<PathBuf, Option<Vec<u8>>>;
+fn snapshot(dir: &Path) -> Snapshot {
+    fn walk_into(dir: &Path, at: &Path, out: &mut Snapshot) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let rel = at.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                out.insert(rel.clone(), None);
+                walk_into(&e.path(), &rel, out);
+            } else {
+                out.insert(rel, Some(std::fs::read(e.path()).unwrap()));
+            }
+        }
+    }
+    let mut out = Snapshot::new();
+    walk_into(dir, Path::new(""), &mut out);
+    out
+}
+/// `dir` holding exactly `snap`.
+fn restore(dir: &Path, snap: &Snapshot) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            std::fs::remove_dir_all(e.path()).unwrap();
+        } else {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    // A directory sorts before what it holds.
+    for (rel, bytes) in snap {
+        match bytes {
+            Some(bytes) => std::fs::write(dir.join(rel), bytes).unwrap(),
+            None => std::fs::create_dir(dir.join(rel)).unwrap(),
+        }
+    }
+}
+/// `b` with `a`'s seal and the top-level records `gone` removed, with what
+/// they hold.
+fn committed(b: &Snapshot, a: &Snapshot, gone: &[&Path]) -> Snapshot {
+    let seal = Path::new("sealed.json");
+    let mut prefix: Snapshot = b
+        .iter()
+        .filter(|(p, _)| !gone.iter().any(|g| p.starts_with(g)))
+        .map(|(p, x)| (p.clone(), x.clone()))
+        .collect();
+    prefix.insert(seal.into(), a[seal].clone());
+    prefix
+}
+/// Every durable prefix of a host `forget` from `b`, the task's records just
+/// before it, to `a`, its seal alone after it: `b` itself, or `a`'s seal with
+/// any subset of `b`'s other records gone, whatever order and durability the
+/// removal had.
+fn forget_prefixes(b: &Snapshot, a: &Snapshot) -> Vec<(String, Snapshot)> {
+    let records: Vec<&Path> = b
+        .keys()
+        .filter(|p| p.components().count() == 1 && *p != Path::new("sealed.json"))
+        .map(PathBuf::as_path)
+        .collect();
+    let mut out = vec![("before forget".to_owned(), b.clone())];
+    for mask in 0..1u32 << records.len() {
+        let gone: Vec<&Path> = records
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask >> i & 1 == 1)
+            .map(|(_, p)| *p)
+            .collect();
+        out.push((format!("committed, {gone:?} removed"), committed(b, a, &gone)));
+    }
+    out
+}
+/// On every durable prefix of host B's `forget` of `task`, the origin's
+/// cleanup retries it on the same boot as the watcher does: it finishes,
+/// leaving `a`, and no launch runs before or after: a launch is refused, or
+/// only its record returned while one is left.
+fn every_forget_prefix_finishes(env: &Env, ctx: &Ctx, task: &TaskId, b: &Snapshot, a: &Snapshot) {
+    let dir = env.host_dir(task);
+    let runs = env.runs();
+    let launch = |at: &str, recorded: bool| match orphan_launch(env, task) {
+        Ok(out) => assert!(recorded && out["launch"].is_object(), "{at}: {out}"),
+        Err(err) => {
+            let why = remote::refusal(&err);
+            assert!(matches!(why, Some("task_sealed" | "launch_ambiguous")), "{at}: {err:#}");
+        }
+    };
+    for (at, prefix) in forget_prefixes(b, a) {
+        restore(&dir, &prefix);
+        launch(&at, prefix.contains_key(Path::new("launch.json")));
+        env.pinned(ctx)
+            .call("forget", &remote::task_arg(task.as_str()), None)
+            .unwrap_or_else(|e| panic!("{at}: {e:#}"));
+        assert!(snapshot(&dir) == *a, "{at}");
+        launch(&at, false);
+        assert_eq!(env.runs(), runs, "{at}");
+        no_kill_or_rm(env);
+    }
+}
+/// A dispatch without a launch record whose late pane the watcher recorded,
+/// then the person ended and removed: the task, host B's records of it just
+/// before the watcher's cleanup `forget` and after it, the origin's journal
+/// before that pass, and the pane as it ran.
+fn forget_after_a_removed_late_pane(
+    env: &Env,
+    ctx: &Ctx,
+) -> (TaskId, Snapshot, Snapshot, BTreeMap<PathBuf, Vec<u8>>, Term) {
+    let (_, task) = start_with_deferred_run(env, ctx);
+    let mut core = Core::new("development".into(), 0);
+    retained_unsettled(env, ctx, &mut core, &task);
+    env.appear();
+    env.later(130_000);
+    env.watch(ctx, &mut core);
+    assert_eq!(task_tabs(ctx, &task), [(address("t1"), true, false)]);
+    let pane = env.w().terms["t1"].clone();
+    env.finish("t1");
+    env.w().terms.remove("t1");
+    let dir = env.host_dir(&task);
+    let before = snapshot(&dir);
+    assert!(before.contains_key(Path::new("dispatched.json")), "{:?}", before.keys());
+    assert!(before.contains_key(Path::new("outcome.json")), "{:?}", before.keys());
+    assert!(!before.contains_key(Path::new("launch.json")), "{:?}", before.keys());
+    let journal = journal_files(ctx);
+    env.later(130_000);
+    env.watch(ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    assert!(task_of(ctx, &task).remote_cleanup.is_none());
+    (task, before, snapshot(&dir), journal, pane)
+}
+
+/// t17 blocker: whatever an interrupted host `forget` left of a task whose
+/// late pane the person ended and removed, the seal it committed first
+/// decides: the next cleanup on the same boot finishes the removal, and
+/// nothing launches.
+#[test]
+fn every_durable_prefix_of_forget_after_a_removed_late_pane_finishes_on_retry() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (task, before, after, journal, _) = forget_after_a_removed_late_pane(&env, &ctx);
+    every_forget_prefix_finishes(&env, &ctx, &task, &before, &after);
+    // The proof gone, the dispatch mark kept, and the origin's journal from
+    // before its cleanup: the watcher's next passes finish it.
+    let dir = env.host_dir(&task);
+    restore(&dir, &committed(&before, &after, &[Path::new("outcome.json")]));
+    rewind_journal(&ctx, &journal);
+    let _ = std::fs::remove_file(&ctx.paths.state);
+    let mut core = Core::new("development".into(), 0);
+    for _ in 0..3 {
+        env.later(130_000);
+        env.watch(&ctx, &mut core);
+    }
+    assert!(snapshot(&dir) == after);
+    let tab = address("t1");
+    assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, true)]);
+    let released = kinds_of(&ctx, "res.released");
+    assert_eq!(released.iter().filter(|e| e.data["name"] == json!(tab)).count(), 1);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert_eq!(env.runs(), 1);
+    no_kill_or_rm(&env);
+}
+
+/// t17 blocker: the same for a task whose recorded launch's pane the person
+/// ended and removed.
+#[test]
+fn every_durable_prefix_of_forget_after_a_recorded_launch_finishes_on_retry() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    env.finish("t1");
+    env.w().terms.remove("t1");
+    let dir = env.host_dir(&task);
+    let before = snapshot(&dir);
+    assert!(before.contains_key(Path::new("launch.json")), "{:?}", before.keys());
+    assert!(before.contains_key(Path::new("dispatched.json")), "{:?}", before.keys());
+    assert!(!before.contains_key(Path::new("outcome.json")), "{:?}", before.keys());
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert_eq!(task_tabs(&ctx, &task), [(address("t1"), true, true)]);
+    every_forget_prefix_finishes(&env, &ctx, &task, &before, &snapshot(&dir));
+}
+
+/// Guard: `forget` commits nothing while it refuses: not before a dispatch's
+/// outcome is proven, not while a labelled pane runs, and a committed forget
+/// still waits for a pane of the task that runs again.
+#[test]
+fn forget_refuses_an_unproven_or_live_dispatch_and_commits_nothing() {
+    {
+        let env = Env::new();
+        let ctx = env.origin();
+        let (_, task) = start_with_deferred_run(&env, &ctx);
+        let dir = env.host_dir(&task);
+        let forget = || env.pinned(&ctx).call("forget", &remote::task_arg(task.as_str()), None);
+        // Dispatched on this boot, no pane yet.
+        let held = snapshot(&dir);
+        let err = forget().unwrap_err();
+        assert_eq!(remote::refusal(&err), Some("dispatch_unsettled"), "{err:#}");
+        assert!(snapshot(&dir) == held);
+        // The pane appears and is recorded; it still runs.
+        env.appear();
+        let mut core = Core::new("development".into(), 0);
+        env.later(130_000);
+        env.watch(&ctx, &mut core);
+        let tab = address("t1");
+        assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)]);
+        let held = snapshot(&dir);
+        assert!(held.contains_key(Path::new("outcome.json")), "{:?}", held.keys());
+        let err = forget().unwrap_err();
+        assert_eq!(remote::refusal(&err), Some("terminal_live"), "{err:#}");
+        assert!(snapshot(&dir) == held);
+        // The person ends it: the forget and the watcher's cleanup finish.
+        env.finish("t1");
+        forget().unwrap();
+        assert!(env.tombstone_only(&task));
+        env.watch(&ctx, &mut core);
+        assert_eq!(task_tabs(&ctx, &task), [(tab, true, true)]);
+        assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+        assert_eq!(env.runs(), 1);
+        no_kill_or_rm(&env);
+    }
+    // A committed forget lost the proof, and a pane of the task runs again.
+    let env = Env::new();
+    let ctx = env.origin();
+    let (task, before, after, _, pane) = forget_after_a_removed_late_pane(&env, &ctx);
+    let dir = env.host_dir(&task);
+    let prefix = committed(&before, &after, &[Path::new("outcome.json")]);
+    restore(&dir, &prefix);
+    assert!(pane.live());
+    env.w().terms.insert("t1".into(), pane);
+    let forget = || env.pinned(&ctx).call("forget", &remote::task_arg(task.as_str()), None);
+    let err = forget().unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("terminal_live"), "{err:#}");
+    assert!(snapshot(&dir) == prefix);
+    env.finish("t1");
+    forget().unwrap();
+    assert!(snapshot(&dir) == after);
+    assert_eq!(env.runs(), 1);
+    no_kill_or_rm(&env);
 }
