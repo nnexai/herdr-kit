@@ -796,6 +796,7 @@ mod tests {
                 host_state: None,
                 remote_ambiguous: None,
                 remote_cleanup: None,
+                launch_unresolved: false,
                 remote_close: None,
                 send_pending: None,
             },

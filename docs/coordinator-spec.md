@@ -792,7 +792,8 @@ lost its reply), or the origin's key is already gone (an interrupted
 unenroll), the unenroll is refused (`remote_unauthenticated`) and the
 error names the two explicit recoveries: `kit-coord machines unenroll
 <machine> --local-only` forgets the machine on the origin without
-contacting it (refused while a task on it is open; host cleanup still
+contacting it (refused while a task on it is open or has an unresolved
+launch; host cleanup still
 pending is given up and the task's tab released: the pane is the person's),
 and `kit-coord remote unpair --origin <core id>` on
 the host deletes that origin's key there under the same rule as `unpair`,
@@ -1002,8 +1003,26 @@ on <machine> is in flight") if that takes longer than 10 s. A connected
 close needs no lock: its seal is the fence. Once an unsealed close or an
 unenrolment returned, nothing on the origin launches that task any more:
 every earlier holder has finished, later starts fail the enrolment check,
-and recovery finds the intent retired or the machine gone. Panes and
+and recovery finds the intent retired or the machine gone. A launch request
+already on its way to the host when its start was interrupted is not
+fenced by that: it can still run until the host is reachable and sealed,
+and it is then owned and shown (see Unresolved launches). Panes and
 records that already exist stay as described; nothing ends a remote pane.
+
+**Unresolved launches.** Once the host has prepared a task, its launch may
+be on its way, and the task shows `launch unresolved` until something the
+host decided settles it: the recorded start, an ambiguous launch, a close
+that sealed the host, or the seal the watcher makes when it cleans up after
+a close that could not seal (`--discard-unread` while unreachable). Such a
+close still retires the task and reports `launch_unresolved` in its reply.
+When the host is reachable again the watcher seals the task first: a launch
+that ran is recorded as the task's tab (`task.launch_settled` names its
+pane), which stays until the person ends the pane, and with no launch
+nothing ever starts for it. Unenrolment, also with `--local-only`, is
+refused (`launch_unresolved`) while a task on the machine has an
+unresolved launch, because the enrolment is the only way left to seal it.
+The person reconnects the machine, lets the watcher settle the launch, ends
+any retained pane, and retries.
 
 **Release.** Release never ends a remote delegate's pane. Ending or parking
 the last pane of a Space makes Herdr close that Space, Herdr has no

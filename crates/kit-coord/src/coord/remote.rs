@@ -910,7 +910,9 @@ fn leftover_key(code: &'static str, machine: &str) -> anyhow::Error {
 /// contacted: the explicit recovery when it already forgot the key (an
 /// earlier reply was lost) or cannot be reached; it also finishes an alias
 /// whose entry is gone but whose key remains. Every task pinned to the
-/// machine must be closed first. The machine's pairing is held exclusively
+/// machine must be closed first, and every launch issued for one settled
+/// by a host seal: the key and the enrolment are the only way left to seal
+/// it. The machine's pairing is held exclusively
 /// throughout, which revokes its launch authority: no start or recovery on
 /// it acts meanwhile. Each step is durable before the next, and a retry of
 /// the same or the named command finishes the job from any prefix.
@@ -948,6 +950,22 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         return Err(error::refused(
             "remote_tasks_remain",
             format!("tasks on {machine} are not closed: {}", open.join(", ")),
+        ));
+    }
+    let unresolved: Vec<&str> = state
+        .tasks
+        .values()
+        .filter(on_machine)
+        .filter(|t| t.launch_unresolved)
+        .map(|t| t.id.as_str())
+        .collect();
+    if !unresolved.is_empty() {
+        return Err(error::refused(
+            "launch_unresolved",
+            format!(
+                "a launch of {} may still run on {machine}: it was issued before the start was interrupted; reconnect {machine} so the watcher seals it, then retry",
+                unresolved.join(", ")
+            ),
         ));
     }
     if !local_only {

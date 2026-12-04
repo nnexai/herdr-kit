@@ -306,6 +306,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     host_state: None,
                     remote_ambiguous: None,
                     remote_cleanup: None,
+                    launch_unresolved: false,
                     remote_close: None,
                     send_pending: None,
                 },
@@ -354,6 +355,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 r.ws = e.ws.clone();
             }
             t.terminal = Some(terminal);
+            t.launch_unresolved = false;
             t.tab = tab;
             t.space = Some(space);
             t.cwd = Some(cwd);
@@ -614,6 +616,10 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     )
                 });
             }
+            // Only a close that sealed the host settles an issued launch.
+            if remote.as_ref().is_some_and(|close| close.final_seq.is_some()) {
+                t.launch_unresolved = false;
+            }
             t.remote_close = remote;
             // A closed task is never launched: its remote tab intent is
             // retired, as a start or an ambiguity retires it.
@@ -636,6 +642,9 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 p.checkout = Some(checkout);
                 p.exe = Some(exe);
             }
+            if let Some(t) = task.as_ref().and_then(|id| s.tasks.get_mut(id)) {
+                t.launch_unresolved = true;
+            }
         }
         Kind::TaskRemoteAmbiguous { reason } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
@@ -643,6 +652,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 return;
             };
             t.remote_ambiguous = Some(reason);
+            t.launch_unresolved = false;
             let task = e.task.clone();
             s.intents
                 .retain(|_, i| !(i.r.remote.is_some() && i.task == task));
@@ -660,6 +670,13 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 return;
             };
             t.remote_cleanup = pending.then_some(summary);
+        }
+        Kind::TaskLaunchSettled { .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.launch_unresolved = false;
         }
         Kind::TaskSendPending { terminal, .. } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {

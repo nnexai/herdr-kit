@@ -493,6 +493,13 @@ pub enum Kind {
     /// Host records of a remote task still to be removed, or removed.
     #[serde(rename = "task.remote_cleanup")]
     TaskRemoteCleanup { pending: bool, summary: String },
+    /// A launch issued before its start was interrupted, settled by the
+    /// host's seal: the pane it started, if any.
+    #[serde(rename = "task.launch_settled")]
+    TaskLaunchSettled {
+        terminal: Option<String>,
+        summary: String,
+    },
     /// A follow-up to a remote agent is about to be delivered.
     #[serde(rename = "task.send_pending")]
     TaskSendPending {
@@ -688,6 +695,7 @@ impl Kind {
             Self::TaskRemoteAmbiguous { .. } => "task.remote_ambiguous",
             Self::TaskRemoteRejected { .. } => "task.remote_rejected",
             Self::TaskRemoteCleanup { .. } => "task.remote_cleanup",
+            Self::TaskLaunchSettled { .. } => "task.launch_settled",
             Self::TaskSendPending { .. } => "task.send_pending",
             Self::TaskSendFailed { .. } => "task.send_failed",
             Self::TaskSendUnconfirmed { .. } => "task.send_unconfirmed",
@@ -737,6 +745,7 @@ impl Kind {
             | Self::TaskSendUnconfirmed { .. }
             | Self::WsRetained { .. } => true,
             Self::TaskRemoteCleanup { pending, .. } => *pending,
+            Self::TaskLaunchSettled { terminal, .. } => terminal.is_some(),
             Self::TaskAttention { state, .. } => *state != AttentionState::Clear,
             Self::TaskHost { state, .. } => state != "connected",
             Self::InstructionSet { .. }

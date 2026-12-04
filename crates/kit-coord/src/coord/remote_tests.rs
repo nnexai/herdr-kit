@@ -2969,6 +2969,254 @@ fn a_stale_starter_after_close_and_cleanup_is_refused_before_dispatch() {
     assert_eq!(state.tasks[&task].state, TaskState::Closed);
 }
 
+/// A start whose `launch` request was lost on its way: the starter returns
+/// after it handed the launch over, as one that was killed then. Its task
+/// keeps the issued launch unresolved.
+fn start_losing_launch(env: &Env, ctx: &Ctx) -> TaskId {
+    let ws = env.ws(ctx);
+    env.w().fail_once.push("launch".into());
+    let err = place::task_start(ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    let task = TaskId::new(&ws, 1);
+    assert!(task_of(ctx, &task).launch_unresolved);
+    task
+}
+/// The killed starter's orphaned `hc exec` child, still delivering a signed
+/// `launch` of the task.
+fn orphan_launch(env: &Env, task: &TaskId) -> Result<Value> {
+    env.pinned(&env.origin())
+        .call("launch", &remote::task_arg(task.as_str()), None)
+}
+/// Host B's lock on the task, held by the test as a busy host: a request
+/// authenticated meanwhile waits for it before it acts.
+fn host_task_lock(env: &Env, task: &TaskId) -> std::fs::File {
+    use fs2::FileExt;
+    let dir = CoordPaths::new(env.b.path()).dir.join("remote").join(ORIGIN);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{}.lock", task.as_str())))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    lock
+}
+/// How many request nonces host B remembers for this origin.
+fn nonces_seen(env: &Env) -> usize {
+    let nonces = CoordPaths::new(env.b.path()).dir.join("remote").join(ORIGIN).join("nonces.json");
+    std::fs::read(&nonces).map_or(0, |bytes| {
+        serde_json::from_slice::<BTreeMap<String, u64>>(&bytes).unwrap().len()
+    })
+}
+/// The orphaned launch is accepted by host B (authenticated, waiting on the
+/// task's lock, not dispatched), the link drops, the person closes the task
+/// discarding what the host holds, `meanwhile` runs, and only then does the
+/// host get to the launch: it starts the agent.
+fn close_over_an_accepted_launch(env: &Env, ctx: &Ctx, task: &TaskId, meanwhile: impl FnOnce()) {
+    let busy = host_task_lock(env, task);
+    std::thread::scope(|scope| {
+        let before = nonces_seen(env);
+        let orphan = scope.spawn(|| orphan_launch(env, task));
+        wait_until("the accepted launch", || nonces_seen(env) > before);
+        env.w().machine_state = "disconnected".into();
+        let out = place::task_close(ctx, &person(), task, "not needed", None, true).unwrap();
+        assert_eq!(out["launch_unresolved"], true, "{out}");
+        meanwhile();
+        assert_eq!(env.runs(), 0);
+        drop(busy);
+        orphan.join().unwrap().unwrap();
+    });
+    assert_eq!(env.runs(), 1);
+}
+/// The task's tabs: name, owned, released.
+fn task_tabs(ctx: &Ctx, task: &TaskId) -> Vec<(String, bool, bool)> {
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    state
+        .resources
+        .iter()
+        .filter(|r| r.r.r#type == ResType::Tab && r.task.as_ref() == Some(task))
+        .map(|r| (r.r.name.clone(), r.owned, r.released))
+        .collect()
+}
+fn no_kill_or_rm(env: &Env) {
+    let w = env.w();
+    let calls = &w.host_calls;
+    assert!(calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")), "{calls:?}");
+}
+
+/// t13 blocker: a launch the interrupted starter had already handed over
+/// keeps an owner. An offline discarding close cannot settle it, so it
+/// reports the launch unresolved and local-only unenrolment is refused; once
+/// the host is reachable its seal records the late agent as the task's tab,
+/// retained until the person ends the pane, and only then does cleanup and
+/// the unenrolment finish.
+#[test]
+fn an_accepted_launch_keeps_its_owner_through_offline_close_and_unenrolment() {
+    let actor = person().actor();
+    let env = Env::new();
+    let ctx = env.origin();
+    let task = start_losing_launch(&env, &ctx);
+    let map = remote::Machines::path(&ctx.paths);
+    let listed = std::fs::read(&map).unwrap();
+    close_over_an_accepted_launch(&env, &ctx, &task, || {
+        let err = remote::unenroll(&ctx, &actor, MACHINE, true).unwrap_err();
+        assert_eq!(code(&err), "launch_unresolved", "{err:#}");
+        assert_eq!(std::fs::read(&map).unwrap(), listed);
+        assert!(remote::origin_key_path(&ctx.paths, MACHINE).exists());
+        assert!(remote::host_key_path(&env.host().paths, ORIGIN).exists());
+    });
+    env.w().machine_state = "connected".into();
+    env.later(130_000);
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    let tab = address("t1");
+    let created = kinds_of(&ctx, "res.created");
+    let created: Vec<_> = created.iter().filter(|e| e.data["name"] == json!(tab)).collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].task.as_ref(), Some(&task));
+    let settled = kinds_of(&ctx, "task.launch_settled");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].data["terminal"], json!(tab));
+    let t = task_of(&ctx, &task);
+    assert!(!t.launch_unresolved);
+    assert!(t.remote_cleanup.is_some());
+    assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)]);
+    no_kill_or_rm(&env);
+    assert_eq!(env.runs(), 1);
+    // The person ends the pane.
+    env.finish("t1");
+    env.watch(&ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    assert_eq!(task_tabs(&ctx, &task), [(tab, true, true)]);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+}
+
+/// t13 blocker: a launch still with the transport when the link dropped
+/// meets the host's seal: the reconnect seal settles that nothing ran, and
+/// the late launch is refused.
+#[test]
+fn a_seal_on_reconnect_refuses_a_launch_still_in_transit() {
+    let actor = person().actor();
+    let env = Env::new();
+    let ctx = env.origin();
+    let task = start_losing_launch(&env, &ctx);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "launch",
+        served: false,
+        gate: gate.clone(),
+    });
+    std::thread::scope(|scope| {
+        let orphan = scope.spawn(|| orphan_launch(&env, &task));
+        wait_until("the launch in transit", || env.w().execs.iter().any(|v| v == "launch"));
+        env.w().machine_state = "disconnected".into();
+        let out = place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap();
+        assert_eq!(out["launch_unresolved"], true, "{out}");
+        let err = remote::unenroll(&ctx, &actor, MACHINE, true).unwrap_err();
+        assert_eq!(code(&err), "launch_unresolved", "{err:#}");
+        env.w().machine_state = "connected".into();
+        env.later(130_000);
+        let mut core = Core::new("development".into(), 0);
+        env.watch(&ctx, &mut core);
+        let settled = kinds_of(&ctx, "task.launch_settled");
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].data["terminal"], Value::Null);
+        let t = task_of(&ctx, &task);
+        assert!(!t.launch_unresolved);
+        assert!(t.remote_cleanup.is_none());
+        assert!(env.tombstone_only(&task));
+        release(&gate);
+        let err = orphan.join().unwrap().unwrap_err();
+        assert_eq!(remote::refusal(&err), Some("task_sealed"), "{err:#}");
+    });
+    assert_eq!(env.runs(), 0);
+    remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+}
+
+/// t13 blocker: whatever durable prefix of the settlement and of the
+/// cleanup after it a crash left, the retry completes them. The two are
+/// replayed one after the other: the host forgets only after the settlement
+/// is durable, and a replay keeps the host as the whole pass left it.
+#[test]
+fn every_durable_prefix_of_a_launch_settlement_completes_it() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let task = start_losing_launch(&env, &ctx);
+    close_over_an_accepted_launch(&env, &ctx, &task, || {});
+    env.w().machine_state = "connected".into();
+    let tab = address("t1");
+    let journal_count = |kind: &str| {
+        kinds_of(&ctx, kind)
+            .iter()
+            .filter(|e| kind != "res.created" || e.data["name"] == json!(tab))
+            .count()
+    };
+    let common = |at: &str| {
+        let state = ctx.journal().unwrap().read_state().unwrap();
+        assert!(state.anomalies.is_empty(), "{at}: {:?}", state.anomalies);
+        assert!(!state.tasks[&task].launch_unresolved, "{at}");
+        assert_eq!(journal_count("res.created"), 1, "{at}");
+        let settled = kinds_of(&ctx, "task.launch_settled");
+        assert_eq!(settled.len(), 1, "{at}");
+        assert_eq!(settled[0].data["terminal"], json!(tab), "{at}");
+        no_kill_or_rm(&env);
+        assert_eq!(env.runs(), 1, "{at}");
+    };
+    // The seal and the settlement; the agent still runs.
+    let before = journal_files(&ctx);
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    let kinds = every_durable_prefix(&env, &ctx, &before, |at| {
+        common(at);
+        assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)], "{at}");
+        assert!(task_of(&ctx, &task).remote_cleanup.is_some(), "{at}");
+    });
+    assert_eq!(kinds, ["res.created", "task.launch_settled"]);
+    // The person ends the pane; the cleanup follows.
+    env.finish("t1");
+    let before = journal_files(&ctx);
+    env.watch(&ctx, &mut core);
+    let kinds = every_durable_prefix(&env, &ctx, &before, |at| {
+        common(at);
+        assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, true)], "{at}");
+        assert!(task_of(&ctx, &task).remote_cleanup.is_none(), "{at}");
+        assert!(env.tombstone_only(&task), "{at}");
+    });
+    assert!(kinds.iter().any(|k| k == "task.remote_cleanup"), "{kinds:?}");
+}
+
+/// The unaffected path: without a close, recovery and the still delivered
+/// launch of the interrupted start meet on the host's task lock, and the
+/// agent starts once, as the task's.
+#[test]
+fn recovery_and_an_orphaned_launch_start_the_agent_once() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let task = start_losing_launch(&env, &ctx);
+    let busy = host_task_lock(&env, &task);
+    std::thread::scope(|scope| {
+        let before = nonces_seen(&env);
+        let orphan = scope.spawn(|| orphan_launch(&env, &task));
+        wait_until("the accepted launch", || nonces_seen(&env) > before);
+        env.later(130_000);
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(busy);
+        });
+        let mut core = Core::new("development".into(), 0);
+        env.watch(&ctx, &mut core);
+        orphan.join().unwrap().unwrap();
+    });
+    assert_eq!(env.runs(), 1);
+    assert_eq!(kinds_of(&ctx, "task.started").len(), 1);
+    let t = task_of(&ctx, &task);
+    assert_eq!(t.state, TaskState::Running);
+    assert_eq!(t.remote_binding.unwrap().incarnation.terminal, "t1");
+    assert!(!t.launch_unresolved);
+    assert!(t.remote_ambiguous.is_none());
+}
+
 /// Finding 2: recovery reads what the host recorded before anything it
 /// would admit now. A status request that never arrived proves nothing; a
 /// recorded launch is the task's even after its role was disallowed, and

@@ -367,8 +367,12 @@ fn intended(state: &State, task: &TaskId) -> bool {
 
 /// Prepare and launch a task on its host from its recorded placement, and
 /// journal what the host prepared while its intent is open (a close may
-/// retire it meanwhile; the host's seal then refuses the launch). The outer
-/// error is local; the inner one is the host's answer to `prepare` or `launch`.
+/// retire it meanwhile; the host's seal then refuses the launch). That line
+/// is durable before `launch` is sent, so every launch issued leaves its task
+/// unresolved until a start, an ambiguity or a host seal settles it (a
+/// recovered placement carries a checkout only once that line is folded).
+/// The outer error is local; the inner one is the host's answer to
+/// `prepare` or `launch`.
 #[allow(clippy::too_many_arguments)]
 fn prepare_and_launch(
     j: &Journal,
@@ -1014,7 +1018,9 @@ pub fn task_close(
         Err(_) => {
             // Without a seal the close revokes the machine's launch
             // authority instead: a start or recovery in flight finishes
-            // first, and none can launch the task once it is closed.
+            // first, and none can launch the task once it is closed. A
+            // launch already issued stays unresolved, owned by the cleanup
+            // that seals the host once it is reachable.
             let revoked = ctx.paths.pairing_lock(&pinned.machine, true).map_err(|e| {
                 if super::error::exit_of(&e).0 != "pairing_busy" {
                     return e;
@@ -1036,7 +1042,11 @@ pub fn task_close(
             )?;
             drop(revoked);
             let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
-            return Ok(json!({"seq": seq, "checks": checks, "discarded_unread": true}));
+            let mut out = json!({"seq": seq, "checks": checks, "discarded_unread": true});
+            if j.read_state()?.tasks.get(&t.id).is_some_and(|t| t.launch_unresolved) {
+                out["launch_unresolved"] = json!(true);
+            }
+            return Ok(out);
         }
     };
     let lock = ingest::drain_lock(&ctx.paths, &t.id, Duration::from_secs(30))?;
@@ -1082,17 +1092,21 @@ pub fn task_close(
 
 /// Remove a closed remote task's host records once its host is reachable
 /// and its agent no longer runs; a task closed without reading discards
-/// what is left. The host keeps the task's seal as its tombstone. Then, from
+/// what is left. A launch the task's close left unresolved is settled
+/// first. The host keeps the task's seal as its tombstone. Then, from
 /// fresh state, its tab is released (what remains of the pane is the
 /// person's) and only after that the cleanup recorded: any durable prefix
 /// keeps it pending, and the retry appends only what is missing.
 pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
+    let j = Journal::with_context(paths, super::new_op()?, None)?;
+    if t.launch_unresolved {
+        settle_launch(&j, host, t, now)?;
+    }
     let mut args = remote::task_arg(t.id.as_str());
     if t.remote_close.as_ref().is_some_and(|c| c.discard_unread) {
         args.push(("discard", "1".into()));
     }
     host.call("forget", &args, None)?;
-    let j = Journal::with_context(paths, super::new_op()?, None)?;
     let mut l = j.lock()?;
     let state = l.state();
     let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
@@ -1110,6 +1124,52 @@ pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64)
         items.push(entry(Kind::TaskRemoteCleanup {
             pending: false,
             summary: format!("{} removed its records of {}", host.machine, t.id.as_str()),
+        }));
+    }
+    l.append(&Actor::Watcher, now(), items)?;
+    Ok(())
+}
+
+/// Settle a launch issued before the task's start was interrupted, which a
+/// close without a seal left unresolved: only the host's seal decides, and
+/// it refuses every later launch. A launch it names becomes the task's owned
+/// tab, retained until the person ends the pane; a launch dispatched without
+/// a record is ambiguous; with neither nothing ran. Appended from fresh state
+/// with the settling line last, so a retry after any durable prefix seals
+/// again and appends only what is missing.
+fn settle_launch(j: &Journal, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
+    let sealed: SealReply = host.call_as("seal", &remote::task_arg(t.id.as_str()), None)?;
+    let mut l = j.lock()?;
+    let state = l.state();
+    if !state.tasks.get(&t.id).is_some_and(|t| t.launch_unresolved) {
+        return Ok(());
+    }
+    let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
+    let (machine, task) = (&host.machine, t.id.as_str());
+    let mut items = Vec::new();
+    if let Some(started) = &sealed.started {
+        let address = host.address(&started.launch.incarnation.terminal);
+        if !state
+            .resources
+            .iter()
+            .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released)
+        {
+            items.push(entry(Kind::ResCreated(ResourceRef::new(ResType::Tab, address.clone()))));
+        }
+        items.push(entry(Kind::TaskLaunchSettled {
+            terminal: Some(address),
+            summary: format!(
+                "{machine} launched {task} before its seal; the pane is retained until the person ends it"
+            ),
+        }));
+    } else if sealed.dispatched {
+        items.push(entry(Kind::TaskRemoteAmbiguous {
+            reason: unrecorded_dispatch(host, &t.id),
+        }));
+    } else {
+        items.push(entry(Kind::TaskLaunchSettled {
+            terminal: None,
+            summary: format!("{machine} sealed {task}; no launch ran"),
         }));
     }
     l.append(&Actor::Watcher, now(), items)?;

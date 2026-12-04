@@ -176,6 +176,9 @@ fn task_json(t: &Task) -> Value {
     if let Some(reason) = &t.remote_ambiguous {
         obj["remote_ambiguous"] = json!(reason);
     }
+    if t.launch_unresolved {
+        obj["launch_unresolved"] = json!(true);
+    }
     if let Some(cleanup) = &t.remote_cleanup {
         obj["remote_cleanup"] = json!(cleanup);
     }
@@ -269,6 +272,9 @@ pub fn board_text(state: &State, now_ms: u64, all: bool) -> String {
                 out.push_str(&format!(" [host {}: {}]", host_name(t), host_state(t)));
                 if t.remote_ambiguous.is_some() {
                     out.push_str(" [launch ambiguous: retained, never driven]");
+                }
+                if t.launch_unresolved {
+                    out.push_str(" [launch unresolved: sealed once the host is reachable]");
                 }
                 if t.remote_cleanup.is_some() {
                     out.push_str(" [host cleanup pending]");
