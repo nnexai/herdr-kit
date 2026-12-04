@@ -266,6 +266,26 @@ request can install or replace a key. You move the key file yourself.
 
 5. Delete the key file on both machines.
 
-`kit-coord machines unenroll <host>` undoes the pairing: the host deletes
-its key once it holds no records of the origin's tasks, then the origin
-deletes its own. To pair again, start from step 1.
+`kit-coord machines unenroll <host>` undoes the pairing once every task on
+the host is closed: the host deletes its key once it holds nothing of the
+origin's tasks but their small close markers, then the origin deletes its
+own. To pair again, start from step 1.
+
+If the unenroll is refused because the host does not accept this origin's
+key any more (for example, an earlier unenroll removed it there but its
+answer never arrived), finish on the origin without contacting the host:
+
+```sh
+kit-coord machines unenroll <host> --local-only
+```
+
+If instead the host still holds the key but cannot be reached from the
+origin, remove it on the host yourself, then run the `--local-only` command
+on the origin:
+
+```sh
+kit-coord --data-dir <host data> remote unpair --origin <origin core id>
+```
+
+Both refuse while tasks remain: close them first. The close markers stay in
+`<host data>/coord/remote/<origin core id>/` until you delete that directory.

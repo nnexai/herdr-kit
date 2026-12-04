@@ -775,10 +775,17 @@ by the user; another mode or owner, or a link, is refused, never tightened,
 and an existing key is never replaced. A key never appears in argv,
 environment, journal, logs, errors or replies; at most its fingerprint (the
 first 8 hex digits of its SHA-256) does. `kit-coord machines unenroll
-<machine>` sends a signed `unpair`; the host deletes its key once it holds
-no records of the origin's tasks (`remote_tasks_remain`), then the origin
-deletes its own key and entry. With the host unreachable, delete the key
-files and entries on both sides by hand.
+<machine>` needs every task on the machine closed and sends a signed
+`unpair`; the host deletes its key once it holds nothing of the origin's
+tasks but their close markers (`remote_tasks_remain`), then the origin
+deletes its own key and entry. If the host already forgot the key (an
+earlier unenroll lost its reply), the signed request is refused and the
+error names the two explicit recoveries: `kit-coord machines unenroll
+<machine> --local-only` forgets the machine on the origin without
+contacting it (refused while a task on it is open; host cleanup still
+pending is given up), and `kit-coord remote unpair --origin <core id>` on
+the host deletes that origin's key there under the same rule as `unpair`.
+Both are the person's commands.
 
 **Protocol 3.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`

@@ -489,6 +489,30 @@ fn only_the_person_pairs_a_host_and_no_bootstrap_installs_a_key() {
     );
 }
 
+/// Finding 5: the explicit unenroll recoveries are the person's; a managed
+/// delegate can run neither.
+#[test]
+fn only_the_person_runs_the_unenroll_recoveries() {
+    let h = Harness::new();
+    let mut term: Value =
+        serde_json::from_str(include_str!("../src/coord/testdata/hc-get-agent.json")).unwrap();
+    term["labels"] =
+        json!({"coord.managed":"1","coord.role":"delegate","coord.task":"ws-aaaaaa-t1"});
+    for args in [
+        &["machines", "unenroll", "m", "--local-only"][..],
+        &["remote", "unpair", "--origin", "core-a"][..],
+    ] {
+        h.queue("hc", "get", &term);
+        let o = h.command(args).env("HC_TERMINAL_ID", "t9").output().unwrap();
+        assert_eq!(o.status.code(), Some(3), "{args:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&o.stderr).unwrap()["error"]["code"],
+            "forbidden_caller",
+            "{args:?}"
+        );
+    }
+}
+
 #[test]
 fn delegate_start_report_and_send_readiness() {
     let h = Harness::new();

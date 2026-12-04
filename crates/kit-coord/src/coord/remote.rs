@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 use super::Ctx;
 use super::adapter::{Exec, MachineInfo, Term, error_kind};
 use super::error;
-use super::kinds::{HostRef, RemoteStart};
+use super::kinds::{Actor, HostRef, Kind, RemoteStart};
+use super::state::{State, Task, TaskState};
 use super::paths::CoordPaths;
 
 pub use super::kinds::Incarnation as HostIncarnation;
@@ -846,12 +847,75 @@ pub fn enroll(
 }
 
 /// `kit-coord machines unenroll`: the host forgets this origin's key on a
-/// signed request once it holds no records of its tasks, then this
-/// coordinator forgets the machine and its own key.
-pub fn unenroll(ctx: &Ctx, machine: &str) -> Result<Value> {
+/// signed request once it holds no more than the seal tombstones of its
+/// tasks, then this coordinator forgets the machine and its own key. With
+/// `local_only` the host is not contacted: the explicit recovery when it
+/// already forgot the key (an earlier reply was lost) or cannot be reached.
+/// Every task pinned to the machine must be closed first; host cleanup
+/// still pending for them is given up, and what the host holds stays there.
+pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Result<Value> {
     let mut machines = Machines::load(&ctx.paths)?;
-    let host = Host::pin(ctx, machine)?;
-    host.call("unpair", &[], None).map_err(passed_on)?;
+    if !machines.machines.contains_key(machine) {
+        return Err(error::refused(
+            "remote_not_enrolled",
+            format!("machine {machine} is not enrolled in machines.json"),
+        ));
+    }
+    let on_machine = |t: &&Task| t.host.as_ref().is_some_and(|h| h.machine == machine);
+    let open = |state: &State| -> Result<()> {
+        let open: Vec<&str> = state
+            .tasks
+            .values()
+            .filter(on_machine)
+            .filter(|t| t.state != TaskState::Closed)
+            .map(|t| t.id.as_str())
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        Err(error::refused(
+            "remote_tasks_remain",
+            format!("tasks on {machine} are not closed: {}", open.join(", ")),
+        ))
+    };
+    let j = ctx.journal()?;
+    open(&j.read_state()?)?;
+    if !local_only {
+        let host = Host::pin(ctx, machine)?;
+        host.call("unpair", &[], None).map_err(|e| {
+            if refusal(&e) != Some("remote_unauthenticated") {
+                return passed_on(e);
+            }
+            error::refused(
+                "remote_unauthenticated",
+                format!(
+                    "{machine} does not accept this coordinator's key; it forgot it already if an earlier unenroll lost its reply. Run `kit-coord machines unenroll {machine} --local-only` here; if {machine} still holds the key, run `kit-coord remote unpair --origin {}` there",
+                    host.origin
+                ),
+            )
+        })?;
+    }
+    let mut lock = j.lock()?;
+    open(lock.state())?;
+    let summary = format!("{machine} was unenrolled; any records it holds stay there");
+    let given_up: Vec<_> = lock
+        .state()
+        .tasks
+        .values()
+        .filter(on_machine)
+        .filter(|t| t.remote_cleanup.is_some())
+        .map(|t| {
+            let kind = Kind::TaskRemoteCleanup {
+                pending: false,
+                summary: summary.clone(),
+            };
+            (Some(t.ws.clone()), Some(t.id.clone()), kind)
+        })
+        .collect();
+    if !given_up.is_empty() {
+        lock.append(actor, ctx.now(), given_up)?;
+    }
+    drop(lock);
     machines.machines.remove(machine);
     machines.save(&ctx.paths)?;
     remove_key(&origin_key_path(&ctx.paths, machine))?;

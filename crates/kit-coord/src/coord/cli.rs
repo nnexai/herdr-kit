@@ -264,10 +264,16 @@ pub enum MachinesCommand {
         key_file: PathBuf,
     },
     /// Unenroll a machine: it forgets this coordinator's key, then this
-    /// coordinator forgets the machine and its own key.
+    /// coordinator forgets the machine and its own key. Every task on it
+    /// must be closed.
     Unenroll {
         /// The enrolled machine name.
         name: String,
+        /// Forget the machine here without contacting it, for example when
+        /// it already forgot this coordinator's key because an earlier
+        /// unenroll lost its reply. Records it holds stay there.
+        #[arg(long)]
+        local_only: bool,
     },
 }
 
@@ -291,6 +297,14 @@ pub enum RemoteVerb {
         /// The pairing key file, mode 0600.
         #[arg(long)]
         key_file: PathBuf,
+    },
+    /// Remove an origin's pairing key here without that origin, for example
+    /// when its `machines unenroll` cannot reach this machine. Refused while
+    /// this machine holds records of its tasks beyond their close markers.
+    Unpair {
+        /// The origin's Herdr core id.
+        #[arg(long)]
+        origin: String,
     },
 }
 

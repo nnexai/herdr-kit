@@ -2539,14 +2539,14 @@ fn unenrolment_removes_both_keys_over_the_signed_channel() {
     let busy = Env::new();
     let ctx = busy.origin();
     busy.started(&ctx);
-    let err = remote::unenroll(&ctx, MACHINE).unwrap_err();
+    let err = remote::unenroll(&ctx, &person().actor(), MACHINE, false).unwrap_err();
     assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
     assert!(remote::host_key_path(&busy.host().paths, ORIGIN).exists());
     assert!(remote::origin_key_path(&ctx.paths, MACHINE).exists());
 
     let env = Env::new();
     let (ctx, hctx) = (env.origin(), env.host());
-    remote::unenroll(&ctx, MACHINE).unwrap();
+    remote::unenroll(&ctx, &person().actor(), MACHINE, false).unwrap();
     assert_eq!(env.w().execs, ["unpair"]);
     assert!(!remote::host_key_path(&hctx.paths, ORIGIN).exists());
     assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
@@ -2706,5 +2706,60 @@ fn a_close_alone_schedules_host_cleanup() {
     env.watch(&ctx, &mut core);
     assert!(task_of(&ctx, &task).remote_cleanup.is_none());
     assert!(env.tombstone_only(&task));
+}
+
+/// Finding 5: an unenroll whose reply was lost is never retried on trust:
+/// the retry names the explicit recoveries, and each side can forget the
+/// pairing alone. Seal tombstones never block unpairing.
+#[test]
+fn a_lost_unenroll_reply_is_recovered_explicitly() {
+    let env = Env::new();
+    let (ctx, hctx) = (env.origin(), env.host());
+    let actor = person().actor();
+    let (_, task) = env.started(&ctx);
+    place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    env.finish("t1");
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    env.w().lose_reply.push("unpair".into());
+    remote::unenroll(&ctx, &actor, MACHINE, false).unwrap_err();
+    assert!(!remote::host_key_path(&hctx.paths, ORIGIN).exists());
+    let enrolled = || remote::Machines::load(&ctx.paths).unwrap().machines.contains_key(MACHINE);
+    assert!(enrolled());
+    let err = remote::unenroll(&ctx, &actor, MACHINE, false).unwrap_err();
+    assert_eq!(code(&err), "remote_unauthenticated");
+    let message = format!("{err:#}");
+    assert!(message.contains(&format!("machines unenroll {MACHINE} --local-only")), "{message}");
+    assert!(message.contains(&format!("remote unpair --origin {ORIGIN}")), "{message}");
+    assert!(enrolled());
+    remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+    assert!(!enrolled());
+    assert!(!remote::origin_key_path(&ctx.paths, MACHINE).exists());
+
+    // The local recovery waits for every task on the machine to close, never
+    // calls the host, and gives up the host cleanup still pending.
+    let env = Env::new();
+    let (ctx, hctx) = (env.origin(), env.host());
+    let (_, task) = env.started(&ctx);
+    let err = remote::unenroll(&ctx, &actor, MACHINE, true).unwrap_err();
+    assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
+    place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    env.w().execs.clear();
+    remote::unenroll(&ctx, &actor, MACHINE, true).unwrap();
+    assert!(env.w().execs.is_empty());
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    let given_up = kinds_of(&ctx, "task.remote_cleanup").pop().unwrap();
+    assert_eq!(
+        given_up.data["summary"],
+        format!("{MACHINE} was unenrolled; any records it holds stay there")
+    );
+    // On the host the person removes the key once nothing but tombstones remains.
+    assert_eq!(code(&host::unpair(&hctx, ORIGIN).unwrap_err()), "remote_tasks_remain");
+    std::fs::remove_dir_all(env.host_dir(&task)).unwrap();
+    host::unpair(&hctx, ORIGIN).unwrap();
+    assert!(!remote::host_key_path(&hctx.paths, ORIGIN).exists());
+    assert_eq!(code(&host::unpair(&hctx, ORIGIN).unwrap_err()), "remote_not_enrolled");
 }
 

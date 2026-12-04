@@ -558,6 +558,7 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
         C::Stats { since, .. } => place::stats(&ctx, since.as_deref())?,
         C::Remote(args) => match args.verb {
             cli::RemoteVerb::Pair { origin, key_file } => host::pair(&ctx, &origin, &key_file)?,
+            cli::RemoteVerb::Unpair { origin } => host::unpair(&ctx, &origin)?,
             cli::RemoteVerb::Serve => unreachable!("served before caller resolution"),
         },
         C::Machines { command } => match command {
@@ -568,7 +569,9 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
                 host_data_dir,
                 key_file,
             } => remote::enroll(&ctx, &name, &host_cli, &host_data_dir, &key_file)?,
-            cli::MachinesCommand::Unenroll { name } => remote::unenroll(&ctx, &name)?,
+            cli::MachinesCommand::Unenroll { name, local_only } => {
+                remote::unenroll(&ctx, &caller.actor(), &name, local_only)?
+            }
         },
     };
     Ok(Output::Json(value))

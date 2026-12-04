@@ -564,6 +564,23 @@ pub fn pair(ctx: &Ctx, origin: &str, key_file: &Path) -> Result<Value> {
     Ok(json!({ "origin": origin, "fingerprint": key.fingerprint() }))
 }
 
+/// `remote unpair`: the person, on this host, removes an origin's pairing
+/// key without the origin, for example when the origin's `machines
+/// unenroll` cannot reach it. Refused like the signed `unpair` while a task
+/// of the origin holds more than its seal tombstone.
+pub fn unpair(ctx: &Ctx, origin: &str) -> Result<Value> {
+    if !remote::valid_component(origin) {
+        return Err(refuse("invalid_request", "invalid origin id"));
+    }
+    if remote::load_key(&remote::host_key_path(&ctx.paths, origin))?.is_none() {
+        return Err(refuse(
+            "remote_not_enrolled",
+            format!("no pairing key of origin {origin} is installed"),
+        ));
+    }
+    forget_key(ctx, origin)
+}
+
 /// Forget an origin's key once no task directory of it holds more than its
 /// seal tombstone. Tombstones stay: task ids are never reused per origin, so
 /// a later pairing of the same origin still honours them.
