@@ -541,13 +541,10 @@ pub fn recover_intent(
         Err(e) if remote::before_dispatch(&e) => return abandon(format!("launch failed: {e:#}")),
         Err(e) => return Err(e),
     };
-    let verified = host.verify(task.as_str())?;
-    if verified.state == "replaced" {
-        return ambiguous(format!(
-            "the agent launched for {} was replaced before its start was recorded",
-            task.as_str()
-        ));
-    }
+    // A host restart revived the original as another process: the original
+    // is still recorded, so what it filed drains against it, and the task is
+    // dormant at once, so the replacement is never sent to or ended.
+    let replaced = host.verify(task.as_str())?.state == "replaced";
     let mut lock = j.lock()?;
     if !lock.state().intents.contains_key(&intent.seq) {
         return Ok(());
@@ -562,6 +559,11 @@ pub fn recover_intent(
         .any(|r| r.r.r#type == ResType::Tab && r.r.name == address && !r.released)
     {
         entries.remove(0);
+    }
+    if replaced {
+        entries.push(entry(Kind::TaskDormant {
+            reason: "replaced_after_restart".into(),
+        }));
     }
     lock.append(&actor, now(), entries)?;
     Ok(())

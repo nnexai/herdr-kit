@@ -802,10 +802,12 @@ exactly this terminal, and the session is recorded. A host refusal given
 before anything could launch closes the task. A failure that may have
 reached the host keeps the intent: the watcher later repeats the idempotent
 `prepare` and `launch` from the recorded placement only, never from the
-workstream's current folder, and records the original incarnation. A launch
-that may have started an agent the host cannot prove ours, or one a host
-restart revived as another process, is `task.remote_ambiguous`. Such a task
-is retained, never sent to, never ended, and shown to the person.
+workstream's current folder, and records the original incarnation. When a
+host restart revived it as another process first, the original is still
+recorded and the task goes dormant (`replaced_after_restart`): what it filed
+arrives, and the replacement is never sent to or ended. A launch that may
+have started an agent the host cannot prove ours is `task.remote_ambiguous`.
+Such a task is retained, never sent to, never ended, and shown to the person.
 
 **Reports.** On the host, `kit-coord report` and `note` from the bound agent
 write the next numbered outbox entry atomically and set the terminal label

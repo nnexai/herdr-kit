@@ -1542,10 +1542,9 @@ fn a_retargeted_alias_receives_nothing() {
     assert!(env.journal(&ctx).iter().all(|k| k != "task.placed"));
 }
 
-/// Fault 13: a lost launch reply is recovered without a second run; an agent
-/// revived by a host restart before that is never owned.
+/// Fault 13: a lost launch reply is recovered without a second run.
 #[test]
-fn a_lost_launch_reply_never_launches_twice_and_never_owns_a_revival() {
+fn a_lost_launch_reply_never_launches_twice() {
     // No restart: recovery records the original agent.
     let env = Env::new();
     let ctx = env.origin();
@@ -1561,27 +1560,6 @@ fn a_lost_launch_reply_never_launches_twice_and_never_owns_a_revival() {
     assert_eq!(t.remote_binding.unwrap().incarnation.pid, std::process::id());
     assert_eq!(env.runs(), 1);
 
-    // Revived before recovery: replaced, retained, never owned.
-    let env = Env::new();
-    let ctx = env.origin();
-    let ws = env.ws(&ctx);
-    env.w().lose_reply.push("launch".into());
-    place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
-    env.revive("t1");
-    env.later(130_000);
-    let mut core = Core::new("development".into(), 0);
-    env.watch(&ctx, &mut core);
-    let task = TaskId::new(&ws, 1);
-    let t = task_of(&ctx, &task);
-    assert!(t.remote_ambiguous.is_some());
-    assert!(t.remote_binding.is_none());
-    assert_eq!(t.state, TaskState::Placed);
-    assert_eq!(env.runs(), 1);
-    let err = place::task_send(&ctx, &person(), &task, "hello").unwrap_err();
-    assert_eq!(code(&err), "launch_ambiguous");
-    assert!(env.w().sends.is_empty());
-    assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill")));
-
     // The host crashed before recording its launch: a named terminal alone is never bound.
     let env = Env::new();
     let ctx = env.origin();
@@ -1596,6 +1574,55 @@ fn a_lost_launch_reply_never_launches_twice_and_never_owns_a_revival() {
     let t = task_of(&ctx, &task);
     assert!(t.remote_ambiguous.as_deref().unwrap().contains("launch_ambiguous"));
     assert_eq!(env.runs(), 1);
+}
+
+/// A lost launch reply, a question from the original agent, then a host
+/// restart that revives it as another process before recovery: the original
+/// is recorded, its question arrives once, and the replacement is never owned.
+#[test]
+fn a_lost_launch_reply_keeps_the_originals_question_when_it_was_replaced() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().lose_reply.push("launch".into());
+    place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    env.report(question("red or blue?"));
+    env.revive("t1");
+    env.later(130_000);
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    env.later(60_000);
+    env.watch(&ctx, &mut core);
+    let t = task_of(&ctx, &task);
+    assert_eq!(t.state, TaskState::Dormant);
+    assert!(t.remote_ambiguous.is_none());
+    assert!(t.terminal.is_none());
+    assert_eq!(
+        t.remote_binding.as_ref().unwrap().incarnation.pid,
+        std::process::id()
+    );
+    let reports = kinds_of(&ctx, "task.reported");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].data["outcome"], "question");
+    assert_eq!(
+        t.blocked.as_ref().unwrap().outcome,
+        super::kinds::Outcome::Question
+    );
+    let dormant = kinds_of(&ctx, "task.dormant");
+    assert_eq!(dormant.len(), 1);
+    assert_eq!(dormant[0].data["reason"], "replaced_after_restart");
+    assert!(kinds_of(&ctx, "task.remote_rejected").is_empty());
+    assert_eq!(env.runs(), 1);
+    let err = place::task_send(&ctx, &person(), &task, "blue").unwrap_err();
+    assert_eq!(code(&err), "remote_resume_unsupported");
+    assert!(env.w().sends.is_empty());
+    // Close drains through the host's final sequence; release never ends the replacement.
+    let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    assert_eq!(out["remote_final_seq"], 1);
+    assert_eq!(kinds_of(&ctx, "task.reported").len(), 1);
+    assert_eq!(task_of(&ctx, &task).state, TaskState::Closed);
+    assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill")));
 }
 
 /// Fault 14: only the pinned native program, as the terminal's own
