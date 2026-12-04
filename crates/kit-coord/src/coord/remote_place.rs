@@ -396,10 +396,10 @@ pub fn task_start(
     l.append(&c.actor(), ctx.now(), items)?;
     drop(l);
 
-    // A failure that may have reached the host keeps the intent; reconcile
-    // finishes it from the recorded placement. A refusal closes the task.
+    // A refusal before anything could launch closes the task. Any other
+    // failure keeps the intent: reconcile finishes it from the recorded placement.
     let unsettled = |e: anyhow::Error| {
-        if remote::definite(&e) {
+        if remote::before_dispatch(&e) {
             let e = passed_on(e);
             match place::launch_failed(ctx, &j, c, &ws, &id, &e) {
                 Ok(()) => e,
@@ -409,7 +409,7 @@ pub fn task_start(
             refuse(
                 "remote_unreachable",
                 format!(
-                    "{} did not answer while starting {}; it is finished or retained when the host is reachable: {e:#}",
+                    "{} did not settle the start of {}; it is finished or retained when the host is reachable: {e:#}",
                     host.machine,
                     id.as_str()
                 ),
@@ -514,7 +514,7 @@ pub fn recover_intent(
     }
     let prepared = match prepare(host, task, ws, p, &t.title, &brief) {
         Ok(prepared) => prepared,
-        Err(e) if remote::definite(&e) => return abandon(format!("launch failed: {e:#}")),
+        Err(e) if remote::before_dispatch(&e) => return abandon(format!("launch failed: {e:#}")),
         Err(e) => return Err(e),
     };
     if p.checkout.is_none() {
@@ -538,7 +538,7 @@ pub fn recover_intent(
         Err(e) if remote::refusal(&e) == Some("launch_ambiguous") => {
             return ambiguous(format!("{e:#}"));
         }
-        Err(e) if remote::definite(&e) => return abandon(format!("launch failed: {e:#}")),
+        Err(e) if remote::before_dispatch(&e) => return abandon(format!("launch failed: {e:#}")),
         Err(e) => return Err(e),
     };
     let verified = host.verify(task.as_str())?;

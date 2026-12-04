@@ -62,7 +62,7 @@ coord/
   remote-drain/<task>.lock   serializes a remote task's drains and its close (origin)
   delegate.json           enrolled origins (delegate host, local, optional)
   origin-keys/<origin>.key   pairing keys of enrolled origins (delegate host, 0600 in 0700)
-  remote/<origin>/<task>/ a delegate host's prepared brief, launch, binding, seal and outbox
+  remote/<origin>/<task>/ a delegate host's prepared brief, dispatch mark, launch record (binding), seal and outbox
 ```
 
 The journal is the only thing written by hand-off points; `state.json` is
@@ -773,7 +773,7 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 |---|---|
 | `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache and whether their program is pinned, allowed roots. An origin the host cannot authenticate is not enrolled. |
 | `prepare` | Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`. |
-| `launch` | Under the task lock: runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` before replying. A recorded launch is only returned again. A terminal for the task without a record is `launch_ambiguous` and never bound. |
+| `launch` | Under the task lock: marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. A recorded launch is only returned again. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
 | `kill` | Ends and removes only a `bound` or `finished` agent; `replaced` is `incarnation_mismatch`. |
 | `session` | The harness session id found in the task's session directory. |
@@ -798,14 +798,14 @@ role, brief digest) before any host call that acts. Then `prepare` and
 `task.remote_prepared` (canonical cwd, checkout, pinned program), `launch`,
 and `res.created` with `task.started` in one append; the tab intent is
 consumed only by that start. Finally the tab is renamed only when it holds
-exactly this terminal, and the session is recorded. A host refusal closes the
-task. A failure that may have reached the host keeps the intent: the
-watcher later repeats the idempotent `prepare` and `launch` from the
-recorded placement only, never from the workstream's current folder, and
-records the original incarnation, or `task.remote_ambiguous` when the
-launch cannot be proven ours or a host restart revived it as another
-process. Such a task is retained, never sent to, never ended, and shown to
-the person.
+exactly this terminal, and the session is recorded. A host refusal given
+before anything could launch closes the task. A failure that may have
+reached the host keeps the intent: the watcher later repeats the idempotent
+`prepare` and `launch` from the recorded placement only, never from the
+workstream's current folder, and records the original incarnation. A launch
+that may have started an agent the host cannot prove ours, or one a host
+restart revived as another process, is `task.remote_ambiguous`. Such a task
+is retained, never sent to, never ended, and shown to the person.
 
 **Reports.** On the host, `kit-coord report` and `note` from the bound agent
 write the next numbered outbox entry atomically and set the terminal label

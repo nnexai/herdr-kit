@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::adapter::{CoreInfo, RunSpec, RunStartedError, Term, error_kind};
+use super::adapter::{CoreInfo, RunSpec, RunStartedError, Term};
 use super::artifacts::{self, ensure_dir_private};
 use super::caller::Caller;
 use super::cli::ReportKind;
@@ -80,8 +80,8 @@ struct Prepared {
     exe: PathBuf,
     argv: Vec<String>,
 }
-/// `launch.json`: the agent this host launched for a task, written before
-/// the launch reply; once present a task is never launched again.
+/// `launch.json`: the agent this host launched for a task and its binding,
+/// written before the launch reply; once present a task is never launched again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Launched {
     pub incarnation: HostIncarnation,
@@ -250,10 +250,15 @@ impl<'a> Served<'a> {
         })
     }
     fn binding(&self, task: &TaskId) -> Result<Option<HostIncarnation>> {
-        read_json(&self.dir(task).join("binding.json"))
+        Ok(self.launched(task)?.map(|l| l.incarnation))
     }
     fn launched(&self, task: &TaskId) -> Result<Option<Launched>> {
         read_json(&self.dir(task).join("launch.json"))
+    }
+    /// Whether a launch of the task was handed to hc: from then on a
+    /// terminal may exist whatever the launch answered.
+    fn dispatched(&self, task: &TaskId) -> Result<bool> {
+        Ok(read_json::<u64>(&self.dir(task).join("dispatched.json"))?.is_some())
     }
     fn sealed(&self, task: &TaskId) -> Result<Option<Sealed>> {
         read_json(&self.dir(task).join("sealed.json"))
@@ -883,29 +888,37 @@ fn bind_launched(s: &Served<'_>, p: &Prepared, terminal: &str) -> Result<HostInc
 
 /// Launch the prepared agent with local hc, bind it and record the launch
 /// before replying. A recorded launch is only returned again; a terminal
-/// named for the task without a record cannot be proven ours.
+/// named for the task without a record cannot be proven ours. Only a refusal
+/// before hc is asked to run anything is definite: from then on every
+/// failure, and every later launch without a record, is `launch_ambiguous`.
 fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
-    let p = s.prepared(task)?;
     if let Some(launched) = s.launched(task)? {
         return Ok(json!({ "launch": launched }));
+    }
+    if s.dispatched(task)? {
+        return Err(refuse(
+            "launch_ambiguous",
+            format!(
+                "a launch of {} was dispatched without a recorded outcome; it is never bound",
+                task.as_str()
+            ),
+        ));
     }
     if s.sealed(task)?.is_some() {
         return Err(refuse("task_sealed", "the task was closed"));
     }
+    let p = s.prepared(task)?;
     let hc = &s.ctx.hc;
-    let ambiguous = || {
-        refuse(
-            "launch_ambiguous",
-            format!(
-                "a terminal for {} exists without a recorded launch; it is never bound",
-                task.as_str()
-            ),
-        )
-    };
     for address in hc.list(false, Some(("coord.task", task.as_str())))? {
         if hc.get(&address)?.is_some_and(|t| s.labelled(&t, &p)) {
-            return Err(ambiguous());
+            return Err(refuse(
+                "launch_ambiguous",
+                format!(
+                    "a terminal for {} exists without a recorded launch; it is never bound",
+                    task.as_str()
+                ),
+            ));
         }
     }
     let spec = RunSpec {
@@ -922,30 +935,30 @@ fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
         ],
         argv: p.argv.clone(),
     };
+    let dir = s.dir(task);
+    write_json(&dir.join("dispatched.json"), &wall_ms())?;
+    // A terminal may exist from here on: nothing is ended, nothing is refused.
+    let after = |e: anyhow::Error| {
+        refuse(
+            "launch_ambiguous",
+            format!(
+                "the launch of {} may have started an agent: {e:#}; it is never bound",
+                task.as_str()
+            ),
+        )
+    };
     let terminal = match hc.run(&spec) {
         Ok(term) => term.address,
-        Err(e) if error_kind(&e) == Some("name_taken") => return Err(ambiguous()),
         Err(e) => match e.downcast_ref::<RunStartedError>() {
             Some(started) => started.address.clone(),
-            None => return Err(e),
+            None => return Err(after(e)),
         },
     };
-    let incarnation = match bind_launched(s, &p, &terminal) {
-        Ok(inc) => inc,
-        Err(e) => {
-            // This launch just started it and it is not the program asked for: end it.
-            let _ = hc.kill(&terminal);
-            let _ = hc.rm(&terminal);
-            return Err(e);
-        }
-    };
-    let dir = s.dir(task);
-    write_json(&dir.join("binding.json"), &incarnation)?;
     let launched = Launched {
-        incarnation,
+        incarnation: bind_launched(s, &p, &terminal).map_err(after)?,
         exe: p.exe.clone(),
     };
-    write_json(&dir.join("launch.json"), &launched)?;
+    write_json(&dir.join("launch.json"), &launched).map_err(after)?;
     Ok(json!({ "launch": launched }))
 }
 

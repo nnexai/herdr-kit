@@ -73,6 +73,8 @@ struct World {
     fg_pending: u32,
     /// Host B reports another process as every agent's foreground.
     fg_foreign: bool,
+    /// Runs right after host B's hc started a terminal.
+    after_run: Option<Box<dyn Fn() + Send>>,
     pid: u32,
 }
 type Shared = Arc<Mutex<World>>;
@@ -136,6 +138,9 @@ impl Hc for HostHc {
                     pane: "p".into(),
                 }],
             });
+        }
+        if let Some(after) = &w.after_run {
+            after();
         }
         Ok(term)
     }
@@ -558,6 +563,7 @@ impl Env {
             app_down: false,
             fg_pending: 0,
             fg_foreign: false,
+            after_run: None,
             pid: std::process::id(),
         };
         let env = Env {
@@ -1604,18 +1610,18 @@ fn launch_binds_only_the_pinned_program_as_its_own_foreground() {
     place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap();
     assert_eq!(kinds_of(&ctx, "task.started").len(), 1);
 
-    // A foreground that never becomes the terminal's own process is refused.
+    // A foreground that never becomes the terminal's own process is never bound.
     let env = Env::new();
     let ctx = env.origin();
     let ws = env.ws(&ctx);
     env.w().fg_foreign = true;
     let began = Instant::now();
     let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
-    assert_eq!(code(&err), "terminal_mismatch", "{err:#}");
+    assert_eq!(code(&err), "launch_ambiguous", "{err:#}");
     assert!(began.elapsed() >= Duration::from_secs(1), "waited for it to settle");
     assert!(kinds_of(&ctx, "task.started").is_empty());
-    // The host ended what it had just started.
-    assert!(env.w().host_calls.iter().any(|c| c == "kill t1"));
+    // Started by this launch, so possibly the agent: never ended either.
+    assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill")));
 
     // The process runs another executable than the pinned one.
     let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
@@ -1624,11 +1630,59 @@ fn launch_binds_only_the_pinned_program_as_its_own_foreground() {
     let ws = env.ws(&ctx);
     env.w().pid = sleeper.id();
     let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
-    assert_eq!(code(&err), "terminal_mismatch", "{err:#}");
+    assert_eq!(code(&err), "launch_ambiguous", "{err:#}");
     assert!(format!("{err:#}").contains("another executable"));
     assert!(kinds_of(&ctx, "task.started").is_empty());
     let _ = sleeper.kill();
     let _ = sleeper.wait();
+}
+
+/// A launch that fails after the host handed it to hc may have started the
+/// agent: it is ambiguous on the origin, retained and never ended, and the
+/// host never launches it again.
+#[test]
+fn a_launch_failing_after_dispatch_is_ambiguous_and_never_ended() {
+    for fault in ["record", "bind"] {
+        let env = Env::new();
+        let ctx = env.origin();
+        let ws = env.ws(&ctx);
+        let task = TaskId::new(&ws, 1);
+        let record = env.host_dir(&task).join("launch.json");
+        match fault {
+            "record" => {
+                let blocked = record.clone();
+                env.w().after_run = Some(Box::new(move || std::fs::create_dir(&blocked).unwrap()));
+            }
+            _ => env.w().fg_foreign = true,
+        }
+        let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+        assert_eq!(code(&err), "launch_ambiguous", "{fault}: {err:#}");
+        let t = task_of(&ctx, &task);
+        assert_eq!(t.state, TaskState::Placed, "{fault}");
+        assert!(t.remote_ambiguous.is_some());
+        assert!(t.remote_binding.is_none());
+        assert!(kinds_of(&ctx, "task.closed").is_empty());
+        assert!(ctx.journal().unwrap().read_state().unwrap().intents.is_empty());
+        // The watcher sends nothing and ends nothing.
+        let mut core = Core::new("development".into(), 0);
+        env.later(130_000);
+        env.watch(&ctx, &mut core);
+        assert!(env.w().sends.is_empty());
+        assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")));
+        assert_eq!(env.w().terms["t1"].state, "live");
+        // Asked again once the fault is gone, the host still cannot say.
+        env.w().after_run = None;
+        env.w().fg_foreign = false;
+        if fault == "record" {
+            std::fs::remove_dir(&record).unwrap();
+        }
+        let again = env
+            .pinned(&ctx)
+            .call("launch", &remote::task_arg(task.as_str()), None)
+            .unwrap_err();
+        assert_eq!(remote::refusal(&again), Some("launch_ambiguous"), "{fault}");
+        assert_eq!(env.runs(), 1);
+    }
 }
 
 /// Fault 15: a result under protected paths is refused like an attachment,

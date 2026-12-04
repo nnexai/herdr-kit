@@ -394,12 +394,29 @@ pub fn passed_on(e: anyhow::Error) -> anyhow::Error {
         .unwrap_or("remote_refused");
     error::refused(code, format!("host refused ({}): {}", r.code, r.message))
 }
-/// Whether `e` says the host certainly did not act: it refused, or the
-/// request never reached a connected, pinned core. Anything else may have
-/// reached it.
-pub fn definite(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<HostRefusal>().is_some()
-        || e.downcast_ref::<NotSent>().is_some()
+/// Refusals a host gives `prepare` or `launch` before it could start
+/// anything; one that may have started an agent is `launch_ambiguous`.
+const BEFORE_DISPATCH: &[&str] = &[
+    "remote_from_terminal",
+    "remote_unauthenticated",
+    "remote_wrong_destination",
+    "remote_os_unsupported",
+    "remote_version_unsupported",
+    "invalid_request",
+    "remote_role_not_allowed",
+    "remote_harness_unsupported",
+    "remote_cwd_not_allowed",
+    "remote_program_unpinned",
+    "task_exists",
+    "task_sealed",
+    "not_prepared",
+];
+/// Whether `e` proves a start request left nothing running: it never
+/// reached the host, or the host refused it before it could launch. Any
+/// other answer, even a signed error, may follow a started agent.
+pub fn before_dispatch(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NotSent>().is_some()
+        || refusal(e).is_some_and(|code| BEFORE_DISPATCH.contains(&code))
 }
 /// The request was never handed to the transport.
 #[derive(Debug)]
