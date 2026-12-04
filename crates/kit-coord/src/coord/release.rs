@@ -468,40 +468,6 @@ fn tab_checks(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec<Check>>
     }
     check_tab(ctx, state, rec)
 }
-/// Have the host remove a remote task's records once its agent no longer
-/// runs; the watcher retries until then and releases the tab.
-fn await_cleanup(lock: &mut Locked<'_>, actor: &Actor, now: u64, rec: &ResourceRec) -> Result<()> {
-    let Some(summary) = rec
-        .task
-        .as_ref()
-        .and_then(|id| lock.state().tasks.get(id))
-        .filter(|t| t.remote_cleanup.is_none())
-        .and_then(|t| {
-            t.host.as_ref().map(|h| {
-                format!(
-                    "{} removes its records of {} once the agent no longer runs",
-                    h.machine,
-                    t.id.as_str()
-                )
-            })
-        })
-    else {
-        return Ok(());
-    };
-    lock.append(
-        actor,
-        now,
-        vec![(
-            rec.ws.clone(),
-            rec.task.clone(),
-            Kind::TaskRemoteCleanup {
-                pending: true,
-                summary,
-            },
-        )],
-    )?;
-    Ok(())
-}
 pub fn release_task_tab(
     ctx: &Ctx,
     j: &Journal,
@@ -516,7 +482,6 @@ pub fn release_task_tab(
         return Ok(Vec::new());
     };
     let _terminal_guard = ctx.terminal_lock(&rec.r.name)?;
-    await_cleanup(&mut lock, actor, ctx.now(), rec)?;
     if tab_gone(ctx, &state, rec)? {
         released(&mut lock, actor, ctx.now(), rec, Some("gone"))?;
         return Ok(Vec::new());
@@ -634,9 +599,6 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
                     }));
                 }
                 continue;
-            }
-            if typ == ResType::Tab {
-                await_cleanup(&mut lock, actor, ctx.now(), &rec)?;
             }
             // A worktree stays until its owned space is released, and a branch
             // until its worktree is.

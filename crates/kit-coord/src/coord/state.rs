@@ -9,7 +9,7 @@ use super::kinds::{
     Rejected, RemoteClose, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
 };
 
-pub const FOLD_VERSION: u32 = 13;
+pub const FOLD_VERSION: u32 = 14;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {

@@ -589,10 +589,22 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             t.blocked = None;
             t.attention = None;
             t.send_pending = None;
-            if let Some(close) = &remote {
-                if close.discard_unread {
-                    t.remote_cleanup = Some("unread host entries are discarded".into());
-                }
+            // Closing a remote task always ends in host cleanup: the watcher
+            // retries the host's `forget` until the agent no longer runs.
+            if let (Some(close), Some(host)) = (&remote, &t.host) {
+                t.remote_cleanup = Some(if close.discard_unread {
+                    format!(
+                        "{} discards unread entries and removes its records of {} once the agent no longer runs",
+                        host.machine,
+                        t.id.as_str()
+                    )
+                } else {
+                    format!(
+                        "{} removes its records of {} once the agent no longer runs",
+                        host.machine,
+                        t.id.as_str()
+                    )
+                });
             }
             t.remote_close = remote;
         }

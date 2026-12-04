@@ -911,9 +911,11 @@ the host published (gaps an interrupted filing left are skipped) and only
 then journals `task.closed` with `remote.final_seq`; an ordinary close
 succeeds only when everything through that sequence arrived. A starter that
 finishes after the close appends nothing. An unreachable host is refused
-(`remote_unreachable`) unless the person passes `--discard-unread`; that
-decision is journaled, and the host's seal and removal are retried until it
-is reachable.
+(`remote_unreachable`) unless the person passes `--discard-unread`. Every
+remote close, ordinary or discarding, leaves `remote_cleanup` pending in the
+journal: the watcher retries the host's `forget` until the agent no longer
+runs (it exited, or the person closed the pane), then records the cleanup
+and releases the tab. The host keeps the task's seal as its tombstone.
 
 **Release.** Release never ends a remote delegate's pane. Ending or parking
 the last pane of a Space makes Herdr close that Space, Herdr has no
@@ -922,9 +924,8 @@ layout, so whether the pane is the last one cannot be checked at the action.
 All remote panes sit in the person's own Spaces, so the tab is retained with
 the failed check `remote_pane_unfenced` ("Herdr cannot fence Space
 occupancy; close this pane when done"), and workstream release reports it as
-retained. Release also leaves `remote_cleanup` pending: the watcher retries
-the host's `forget` until the agent no longer runs (it exited, or the person
-closed the pane), then records the cleanup and releases the tab. Remote
+retained. The host's records are removed by the cleanup that the task's
+close scheduled. Remote
 release never closes a tab or a Space, and reconcile never renames a remote
 tab. The watcher's own rechecks never call a host for a remote tab.
 

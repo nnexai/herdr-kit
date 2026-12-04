@@ -2667,3 +2667,44 @@ fn a_refused_start_closes_only_after_a_seal_without_a_launch() {
     assert_eq!(env.runs(), 0);
 }
 
+/// Finding 4: closing a remote task schedules its host cleanup by itself.
+/// A task closed before anything was prepared, with no starter left, keeps
+/// only its tombstone; a bound close whose release never ran is cleaned up.
+#[test]
+fn a_close_alone_schedules_host_cleanup() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().fail_once.push("prepare".into());
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    place::task_close(&ctx, &person(), &task, "not needed", None, false).unwrap();
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert!(env.tombstone_only(&task));
+    // The close is durable, the release that followed it never ran.
+    let (ws, task) = env.started(&ctx);
+    let close = Kind::TaskClosed {
+        reason: "done".into(),
+        outcome: None,
+        remote: Some(super::kinds::RemoteClose {
+            final_seq: Some(0),
+            discard_unread: false,
+        }),
+    };
+    ctx.journal()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .append(&person().actor(), NOW, vec![(Some(ws), Some(task.clone()), close)])
+        .unwrap();
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    env.finish("t1");
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert!(env.tombstone_only(&task));
+}
+
