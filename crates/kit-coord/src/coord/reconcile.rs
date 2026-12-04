@@ -2,13 +2,14 @@
 use super::{
     Ctx,
     adapter::{AppSnapshot, AppSpace, Term},
-    git,
+    error, git,
     ids::{TaskId, WsId},
     journal::{Journal, Locked},
     kinds::{Actor, Check, Entry, Kind, ResType, SessionRef},
     launch,
     release::{self, Mode},
     remote::{self, Machines, Reach},
+    remote_place,
     rules::Facts,
     state::{Intent, ResourceRec, State, TaskState, WsState},
 };
@@ -25,6 +26,7 @@ pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>
     refresh_terminals(ctx, facts)?;
     let app = ctx.app.ls().ok();
     let history = j.read_after(0)?;
+    interrupted_sends(ctx, j)?;
     let mut lock = j.lock()?;
     let state = lock.state().clone();
     let stale = |i: &&Intent| ctx.now().saturating_sub(i.ts_ms) >= STALE_INTENT_MS;
@@ -60,6 +62,35 @@ pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>
         release::release_ws(ctx, j, &Actor::Watcher, &ws.id, Mode::Recheck)?;
     }
     j.read_after(before)
+}
+
+/// A follow-up whose sending command ended without recording an outcome:
+/// once the terminal lock the sender held for the whole send is free, it is
+/// recorded as unconfirmed, never sent again, and its questions stay open.
+fn interrupted_sends(ctx: &Ctx, j: &Journal) -> Result<()> {
+    let state = j.read_state()?;
+    for t in state.tasks.values() {
+        let Some((seq, terminal)) = &t.send_pending else {
+            continue;
+        };
+        let _sender_gone = match ctx.terminal_lock(terminal) {
+            Ok(guard) => guard,
+            Err(e) if error::exit_of(&e).0 == "terminal_busy" => continue,
+            Err(e) => return Err(e),
+        };
+        let mut lock = j.lock()?;
+        let pending = lock.state().tasks.get(&t.id).and_then(|t| t.send_pending.as_ref());
+        if pending.map(|(pending, _)| pending) != Some(seq) {
+            continue;
+        }
+        let reason = "the sending command ended without recording whether the follow-up arrived";
+        let entries = remote_place::send_unconfirmed(reason)
+            .into_iter()
+            .map(|kind| (Some(t.ws.clone()), Some(t.id.clone()), kind))
+            .collect();
+        lock.append(&Actor::Watcher, ctx.now(), entries)?;
+    }
+    Ok(())
 }
 
 fn note(

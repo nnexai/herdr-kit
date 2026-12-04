@@ -198,9 +198,10 @@ pub struct Task {
     /// How the host outbox was settled when the task closed.
     #[serde(default)]
     pub remote_close: Option<RemoteClose>,
-    /// A follow-up recorded as pending and not yet confirmed or failed.
+    /// A follow-up recorded as pending and not yet confirmed or failed: its
+    /// entry and the terminal its sender locked.
     #[serde(default)]
-    pub send_pending: Option<u64>,
+    pub send_pending: Option<(u64, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

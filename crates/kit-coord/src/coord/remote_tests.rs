@@ -2799,3 +2799,49 @@ fn a_blob_replaced_by_a_symlink_is_unavailable() {
     assert_eq!(out["remote_final_seq"], 2);
 }
 
+/// Finding 7: a send whose command ended without an outcome becomes
+/// unconfirmed once its terminal lock is free; it is never resent, and the
+/// question stays open. While the lock is held the sender may still run.
+#[test]
+fn an_interrupted_send_becomes_unconfirmed_and_is_never_resent() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (ws, task) = env.started(&ctx);
+    env.report(question("red or blue?"));
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    let j = ctx.journal().unwrap();
+    let upto = j.read_state().unwrap().last_seq;
+    let pending = Kind::TaskSendPending {
+        message: env.a.path().join("follow-up"),
+        terminal: address("t1"),
+        answers_upto: Some(upto),
+    };
+    j.lock()
+        .unwrap()
+        .append(&person().actor(), NOW, vec![(Some(ws), Some(task.clone()), pending)])
+        .unwrap();
+    let mut core = Core::new("development".into(), 0);
+    let sender = ctx.terminal_lock(&address("t1")).unwrap();
+    core.reconcile(&ctx, &j).unwrap();
+    core.settle_remote(&ctx, &j);
+    assert!(kinds_of(&ctx, "task.send_unconfirmed").is_empty());
+    assert!(task_of(&ctx, &task).send_pending.is_some());
+    drop(sender);
+    for _ in 0..2 {
+        core.reconcile(&ctx, &j).unwrap();
+        core.settle_remote(&ctx, &j);
+    }
+    let unconfirmed = kinds_of(&ctx, "task.send_unconfirmed");
+    assert_eq!(unconfirmed.len(), 1);
+    assert_eq!(
+        unconfirmed[0].data["reason"],
+        "the sending command ended without recording whether the follow-up arrived"
+    );
+    let attention = kinds_of(&ctx, "task.attention").pop().unwrap();
+    assert_eq!(attention.data["state"], "error");
+    let t = task_of(&ctx, &task);
+    assert!(t.send_pending.is_none());
+    assert_eq!(t.blocked.unwrap().text, "red or blue?");
+    assert!(kinds_of(&ctx, "task.sent").is_empty());
+    assert!(env.w().sends.is_empty());
+}

@@ -908,8 +908,11 @@ host confirm the original agent, and records `task.sent` only once `hc send`
 succeeded. A certain failure is `task.send_failed`; an outcome that may or
 may not have reached the agent is `task.send_unconfirmed` with attention.
 Neither closes a question or blocked episode. `task.sent` closes only what
-`task.send_pending` answered, so a question the agent files meanwhile stays
-open.
+`task.send_pending` answered, so a question the agent files or the person
+asks meanwhile stays open. A send whose command ended without recording an
+outcome is found by the watcher once the terminal lock the sender held is
+free; it becomes `task.send_unconfirmed` with attention and is never sent
+again.
 
 **Close.** Closing a remote task takes the drain lock and seals the host,
 which fences any start still in flight for good: a later `prepare` or

@@ -898,15 +898,7 @@ pub fn task_send(
             j.lock()?.append(
                 &c.actor(),
                 ctx.now(),
-                vec![
-                    entry(Kind::TaskSendUnconfirmed {
-                        reason: reason.clone(),
-                    }),
-                    entry(Kind::TaskAttention {
-                        state: AttentionState::Error,
-                        msg: Some(format!("follow-up may not have arrived: {reason}")),
-                    }),
-                ],
+                send_unconfirmed(&reason).into_iter().map(entry).collect(),
             )?;
             Err(refuse(
                 "send_unconfirmed",
@@ -914,6 +906,20 @@ pub fn task_send(
             ))
         }
     }
+}
+
+/// What a follow-up that may or may not have reached the agent records:
+/// its outcome and an attention error. Its questions stay open.
+pub(super) fn send_unconfirmed(reason: &str) -> [Kind; 2] {
+    [
+        Kind::TaskSendUnconfirmed {
+            reason: reason.into(),
+        },
+        Kind::TaskAttention {
+            state: AttentionState::Error,
+            msg: Some(format!("follow-up may not have arrived: {reason}")),
+        },
+    ]
 }
 
 /// Close a remote task: its host stops accepting filings, preparations and

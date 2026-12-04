@@ -656,12 +656,12 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             };
             t.remote_cleanup = pending.then_some(summary);
         }
-        Kind::TaskSendPending { .. } => {
+        Kind::TaskSendPending { terminal, .. } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
                 return;
             };
-            t.send_pending = Some(e.seq);
+            t.send_pending = Some((e.seq, terminal));
         }
         Kind::TaskSendFailed { .. } | Kind::TaskSendUnconfirmed { .. } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
