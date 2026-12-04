@@ -345,11 +345,23 @@ impl<'a> Served<'a> {
         }
         Ok(())
     }
+    /// The highest entry the origin acknowledged; `ack` records it before
+    /// unpublishing those entries.
+    fn acked(&self, task: &TaskId) -> Result<u64> {
+        Ok(read_json::<u64>(&self.dir(task).join("acked.json"))?.unwrap_or(0))
+    }
+    /// The last entry this outbox published: one still listed or one
+    /// acknowledged. A number a filing reserved but never published is not one.
+    fn published_through(&self, task: &TaskId) -> Result<u64> {
+        Ok(self
+            .acked(task)?
+            .max(self.outbox_entries(task)?.last().copied().unwrap_or(0)))
+    }
     /// The last sequence this task's outbox has handed out.
     fn last_seq(&self, task: &TaskId) -> Result<u64> {
         Ok(read_json::<u64>(&self.dir(task).join("outbox.seq"))?
             .unwrap_or(0)
-            .max(self.outbox_entries(task)?.last().copied().unwrap_or(0)))
+            .max(self.published_through(task)?))
     }
 }
 
@@ -1089,12 +1101,18 @@ fn blob(
 fn ack(s: &Served<'_>, task: &TaskId, upto: u64) -> Result<Value> {
     let _lock = s.lock(task)?;
     let outbox = s.outbox(task);
-    let mut removed = 0;
-    for seq in s
+    let seqs: Vec<u64> = s
         .outbox_entries(task)?
         .into_iter()
         .filter(|seq| *seq <= upto)
-    {
+        .collect();
+    // Recorded first, so a seal never names less than the origin holds.
+    let acked = s.acked(task)?;
+    if let Some(&last) = seqs.last().filter(|last| **last > acked) {
+        write_json(&s.dir(task).join("acked.json"), &last)?;
+    }
+    let mut removed = 0;
+    for seq in seqs {
         let path = outbox.join(seq.to_string());
         no_links(&path, SymlinkMessage::WithPath)?;
         let suffix = remote::hex(&ids::random::<6>()?);
@@ -1109,7 +1127,8 @@ fn ack(s: &Served<'_>, task: &TaskId, upto: u64) -> Result<Value> {
 }
 
 /// Accept no more filings for a task; the reply names the last entry the
-/// outbox accepted. Idempotent.
+/// outbox published or the origin acknowledged, never a number a filing
+/// reserved without publishing. Idempotent.
 fn seal(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
     s.prepared(task)?;
@@ -1117,7 +1136,7 @@ fn seal(s: &Served<'_>, task: &TaskId) -> Result<Value> {
         Some(sealed) => sealed,
         None => {
             let sealed = Sealed {
-                final_seq: s.last_seq(task)?,
+                final_seq: s.published_through(task)?,
             };
             write_json(&s.dir(task).join("sealed.json"), &sealed)?;
             sealed

@@ -1104,6 +1104,62 @@ fn close_while_disconnected_is_refused_or_discards_explicitly() {
     assert!(kinds_of(&ctx, "task.reported").is_empty());
 }
 
+/// A filing interrupted after it reserved its number but before publishing
+/// leaves a gap: the seal names the last published or acknowledged entry, so
+/// an ordinary close still finishes.
+#[test]
+fn a_reserved_but_unpublished_number_never_blocks_close() {
+    for drained in [false, true] {
+        let env = Env::new();
+        let ctx = env.origin();
+        let (_, task) = env.started(&ctx);
+        env.report(Filing::Note("one"));
+        if drained {
+            ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+            assert_eq!(env.outbox_len(&task), 0);
+        }
+        // What the crash leaves: the counter moved, the entry never appeared.
+        std::fs::write(env.host_dir(&task).join("outbox.seq"), "2").unwrap();
+        let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+        assert_eq!(out["remote_final_seq"], 1, "drained={drained}");
+        let kinds = env.journal(&ctx);
+        let note = kinds.iter().position(|k| k == "task.note").unwrap();
+        let closed = kinds.iter().position(|k| k == "task.closed").unwrap();
+        assert!(note < closed);
+        assert_eq!(task_of(&ctx, &task).state, TaskState::Closed);
+    }
+}
+
+/// A report filed after such a gap is ingested, and close waits for it.
+#[test]
+fn a_report_after_an_unpublished_number_is_ingested_before_close() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    env.report(Filing::Note("one"));
+    std::fs::write(env.host_dir(&task).join("outbox.seq"), "2").unwrap();
+    assert_eq!(env.report(question("red or blue?"))["seq"], 3);
+    // While entry 3 has not arrived the close is refused and nothing closes.
+    env.w().tamper = Some(Box::new(|verb, v| {
+        if verb == "drain" {
+            v["entries"].as_array_mut().unwrap().retain(|e| e["seq"] != 3);
+        }
+    }));
+    let err = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap_err();
+    assert_eq!(code(&err), "remote_unread");
+    assert!(kinds_of(&ctx, "task.closed").is_empty());
+    assert_eq!(task_of(&ctx, &task).remote_seq, 1);
+    env.w().tamper = None;
+    let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    assert_eq!(out["remote_final_seq"], 3);
+    let kinds = env.journal(&ctx);
+    let reported = kinds.iter().position(|k| k == "task.reported").unwrap();
+    let closed = kinds.iter().position(|k| k == "task.closed").unwrap();
+    assert!(reported < closed);
+    assert_eq!(kinds_of(&ctx, "task.note").len(), 1);
+    assert_eq!(task_of(&ctx, &task).remote_seq, 3);
+}
+
 /// Fault 6: a link that drops after the host confirmed the agent but before
 /// the send leaves the question open.
 #[test]

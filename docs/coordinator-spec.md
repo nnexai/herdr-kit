@@ -778,7 +778,7 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | `kill` | Ends and removes only a `bound` or `finished` agent; `replaced` is `incarnation_mismatch`. |
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. |
-| `seal` | Accepts no more filings for the task (`task_sealed`) and returns the last accepted entry. |
+| `seal` | Accepts no more filings for the task (`task_sealed`) and returns the last entry it published or the origin acknowledged; a number an interrupted filing reserved but never published does not count. |
 | `forget` | Removes the task's host records once its outbox is empty (or, sealed, discarded) and its agent no longer runs. |
 
 A remote agent's *incarnation* is its local terminal, pid, terminal creation
@@ -863,10 +863,11 @@ may not have reached the agent is `task.send_unconfirmed` with attention.
 Neither closes a question or blocked episode.
 
 **Close.** Closing a remote task seals its host outbox, drains everything the
-host accepted under the drain lock, and only then journals `task.closed`
-with `remote.final_seq`. An unreachable host is refused (`remote_unreachable`)
-unless the person passes `--discard-unread`; that decision is journaled, and
-the host's seal and removal are retried until it is reachable.
+host published under the drain lock (gaps an interrupted filing left are
+skipped), and only then journals `task.closed` with `remote.final_seq`. An
+unreachable host is refused (`remote_unreachable`) unless the person passes
+`--discard-unread`; that decision is journaled, and the host's seal and
+removal are retried until it is reachable.
 
 **Release.** A remote tab is released only when its host is connected and
 pinned, the app shows this terminal in the recorded tab of the recorded
