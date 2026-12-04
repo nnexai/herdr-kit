@@ -248,11 +248,21 @@ struct Started {
     prepared: Prepared,
     launch: Launched,
 }
-/// The host's `seal` reply.
+/// The host's `seal` reply: final once sealed.
 #[derive(Deserialize)]
 struct SealReply {
     final_seq: u64,
     started: Option<Started>,
+    dispatched: bool,
+}
+
+/// Why a start whose launch was dispatched without a recorded outcome is ambiguous.
+fn unrecorded_dispatch(host: &Host, task: &TaskId) -> String {
+    format!(
+        "{} dispatched a launch of {} without a recorded outcome (launch_ambiguous); it is never bound",
+        host.machine,
+        task.as_str()
+    )
 }
 
 /// Record a launched agent as the task's in one append under the journal
@@ -401,12 +411,24 @@ fn prepare_and_launch(
         }))
 }
 
+/// What a seal decided about a start its host refused.
+enum Decided {
+    /// The launch it names, recorded as the task's start.
+    Launched(Started),
+    /// A launch was dispatched without a recorded outcome, for this reason:
+    /// the start is ambiguous and never bound.
+    Ambiguous(String),
+    /// Nothing was dispatched: the task is closed as never launched.
+    Abandoned,
+}
+
 /// Settle a start the host refused before anything could launch. Only a
 /// signed `seal` reply decides, and the seal fences every later prepare and
-/// launch: a launch it names is recorded as the task's; with none the task
-/// is closed as never launched, and its host cleanup follows from that
-/// close. A seal that fails decides nothing and the intent stays. Returns
-/// the launch the seal named.
+/// launch: a launch it names is recorded as the task's; a launch dispatched
+/// without a record keeps the start ambiguous (`task.remote_ambiguous` while
+/// its intent is open); with neither the task is closed as never launched,
+/// and its host cleanup follows from that close. A seal that fails decides
+/// nothing and the intent stays.
 fn seal_then_decide(
     j: &Journal,
     actor: &Actor,
@@ -415,21 +437,32 @@ fn seal_then_decide(
     ws: &WsId,
     task: &TaskId,
     reason: &str,
-) -> Result<Option<Started>> {
+) -> Result<Decided> {
     let sealed: SealReply = host.call_as("seal", &remote::task_arg(task.as_str()), None)?;
     if let Some(started) = sealed.started {
         record_launch(j, actor, now(), host, task, &started)?;
-        return Ok(Some(started));
+        return Ok(Decided::Launched(started));
     }
     let mut lock = j.lock()?;
-    if intended(lock.state(), task) {
+    let open = intended(lock.state(), task);
+    if sealed.dispatched {
+        let reason = unrecorded_dispatch(host, task);
+        if open {
+            let kind = Kind::TaskRemoteAmbiguous {
+                reason: reason.clone(),
+            };
+            lock.append(actor, now(), vec![(Some(ws.clone()), Some(task.clone()), kind)])?;
+        }
+        return Ok(Decided::Ambiguous(reason));
+    }
+    if open {
         let close = RemoteClose {
             final_seq: Some(sealed.final_seq),
             discard_unread: false,
         };
         place::abandon_launch(&mut lock, actor, now(), ws, task, reason, Some(close))?;
     }
-    Ok(None)
+    Ok(Decided::Abandoned)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -625,8 +658,9 @@ pub fn task_start(
             let e = passed_on(e);
             let reason = format!("launch failed: {e:#}");
             match seal_then_decide(&j, &c.actor(), &now, &host, &ws, &id, &reason) {
-                Ok(Some(started)) => started,
-                Ok(None) => return Err(e),
+                Ok(Decided::Launched(started)) => started,
+                Ok(Decided::Ambiguous(reason)) => return Err(refuse("launch_ambiguous", reason)),
+                Ok(Decided::Abandoned) => return Err(e),
                 Err(seal) => return Err(unreachable(seal)),
             }
         }
@@ -679,8 +713,9 @@ pub fn task_start(
 /// record is ambiguous. Only then are the idempotent `prepare` and `launch`
 /// repeated from the recorded placement, never from the workstream's
 /// current folder. A refusal closes the task only through a seal reply
-/// without a launch; any other failure, a request never sent included,
-/// keeps the intent for the next pass.
+/// showing neither a launch nor a dispatch, and one showing a dispatch keeps
+/// it ambiguous; any other failure, a request never sent included, keeps the
+/// intent for the next pass.
 pub fn recover_intent(
     paths: &CoordPaths,
     host: &Host,
@@ -712,11 +747,7 @@ pub fn recover_intent(
         return record_launch(&j, &actor, now(), host, task, &started).map(drop);
     }
     if status.dispatched {
-        return ambiguous(format!(
-            "{} dispatched a launch of {} without a recorded outcome (launch_ambiguous); it is never bound",
-            host.machine,
-            task.as_str()
-        ));
+        return ambiguous(unrecorded_dispatch(host, task));
     }
     let refused = |reason: String| seal_then_decide(&j, &actor, now, host, ws, task, &reason).map(drop);
     let brief = std::fs::read(&t.brief)?;
@@ -936,7 +967,8 @@ pub(super) fn send_unconfirmed(reason: &str) -> [Kind; 2] {
 
 /// Close a remote task: its host stops accepting filings, preparations and
 /// launches; an agent it launched that the origin has not recorded is
-/// recorded; everything it accepted is ingested under the drain lock, and
+/// recorded, and a launch it dispatched without a record is recorded as
+/// ambiguous; everything it accepted is ingested under the drain lock, and
 /// only then is the task closed with that final sequence. An unreachable
 /// host is refused unless the person discards what it still holds.
 pub fn task_close(
@@ -949,39 +981,41 @@ pub fn task_close(
     discard_unread: bool,
 ) -> Result<Value> {
     let pinned = t.host.as_ref().context("task is not remote")?;
-    let close = |remote: RemoteClose| -> Result<u64> {
+    let close = |remote: RemoteClose, ambiguous: Option<String>| -> Result<u64> {
         let mut l = j.lock()?;
-        if l
+        let Some(fresh) = l
             .state()
             .tasks
             .get(&t.id)
-            .is_none_or(|t| t.state == TaskState::Closed)
-        {
+            .filter(|t| t.state != TaskState::Closed)
+        else {
             return Err(refuse("task_closed", "task already closed"));
-        }
-        let entries = l.append(
-            &c.actor(),
-            ctx.now(),
-            vec![(
-                Some(t.ws.clone()),
-                Some(t.id.clone()),
-                Kind::TaskClosed {
-                    reason: reason.into(),
-                    outcome,
-                    remote: Some(remote),
-                },
-            )],
-        )?;
-        Ok(entries[0].seq)
+        };
+        let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
+        let mut items: Vec<_> = ambiguous
+            .filter(|_| fresh.remote_ambiguous.is_none())
+            .map(|reason| entry(Kind::TaskRemoteAmbiguous { reason }))
+            .into_iter()
+            .collect();
+        items.push(entry(Kind::TaskClosed {
+            reason: reason.into(),
+            outcome,
+            remote: Some(remote),
+        }));
+        let entries = l.append(&c.actor(), ctx.now(), items)?;
+        Ok(entries[entries.len() - 1].seq)
     };
     let host = match Host::of_task(ctx, pinned) {
         Ok(host) => host,
         Err(e) if !discard_unread => return Err(e),
         Err(_) => {
-            let seq = close(RemoteClose {
-                final_seq: None,
-                discard_unread: true,
-            })?;
+            let seq = close(
+                RemoteClose {
+                    final_seq: None,
+                    discard_unread: true,
+                },
+                None,
+            )?;
             let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
             return Ok(json!({"seq": seq, "checks": checks, "discarded_unread": true}));
         }
@@ -1013,10 +1047,15 @@ pub fn task_close(
             ));
         }
     }
-    let seq = close(RemoteClose {
-        final_seq: Some(last),
-        discard_unread: false,
-    })?;
+    let ambiguous = (sealed.started.is_none() && sealed.dispatched)
+        .then(|| unrecorded_dispatch(&host, &t.id));
+    let seq = close(
+        RemoteClose {
+            final_seq: Some(last),
+            discard_unread: false,
+        },
+        ambiguous,
+    )?;
     drop(lock);
     let checks = release::release_task_tab(ctx, j, &c.actor(), &t.id)?;
     Ok(json!({"seq": seq, "checks": checks, "remote_final_seq": last}))

@@ -1199,13 +1199,19 @@ fn ack(s: &Served<'_>, task: &TaskId, upto: u64) -> Result<Value> {
 
 /// Accept no more filings, preparations or launches for a task; the reply
 /// names the last entry the outbox published or the origin acknowledged,
-/// never a number a filing reserved without publishing, and the launch
-/// record if the agent was launched. The seal is permanent: `forget` keeps
-/// it as the task's tombstone. Idempotent.
+/// never a number a filing reserved without publishing, the launch record if
+/// the agent was launched, and whether a launch was dispatched. Under the
+/// task lock, which a launch holds from its dispatch mark to its record, so
+/// once sealed the pair is final. The seal is permanent: `forget` keeps it as
+/// the task's tombstone. Idempotent.
 fn seal(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
     let sealed = sealed_locked(s, task)?;
-    Ok(json!({ "final_seq": sealed.final_seq, "started": started(s, task)? }))
+    Ok(json!({
+        "final_seq": sealed.final_seq,
+        "started": started(s, task)?,
+        "dispatched": s.dispatched(task)?,
+    }))
 }
 /// The task's seal, written now if it has none. The caller holds the task lock.
 fn sealed_locked(s: &Served<'_>, task: &TaskId) -> Result<Sealed> {

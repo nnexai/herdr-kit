@@ -801,7 +801,7 @@ take it exclusively before checking for records, so they wait for such a
 request and then see what it recorded. A lock still busy after 10 s is
 `pairing_busy`.
 
-**Protocol 3.** Standard input carries one header line
+**Protocol 4.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`
 and then exactly `body_len` body bytes; the MAC is HMAC-SHA256 over the
 header without it. Before acting the host checks, in order: the header and
@@ -823,7 +823,7 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. A blob that is missing, not a regular file, or reached through a symlink is `blob_unavailable`; it is never read through a link. |
-| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
+| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count), the launch record when the agent was launched, and whether a launch was dispatched. Both are read under the task lock, which a launch holds from its dispatch mark to its record, so they are final once sealed. |
 | `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded) and no terminal on the host labelled for this origin and task still runs: the bound agent, one a Herdr restart revived or replaced, or one never bound (`terminal_live` otherwise). The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
 | `unpair` | Deletes the origin's key once no task of it holds more than its tombstone; tombstones stay, so a later pairing of the same origin still honours them. The origin then forgets the machine. |
 
@@ -852,8 +852,10 @@ retired only by that start, by `task.remote_ambiguous` or by the task's
 close. Finally the tab is renamed only when it holds
 exactly this terminal, and the session is recorded. Any failure keeps the
 intent, and a refusal alone decides nothing: the starter or the watcher
-seals the host, and only a seal reply without a launch closes the task as
-never launched (one with a launch records that agent as the task's). If the
+seals the host. A seal reply with a launch records that agent as the task's;
+one with a dispatched launch but no record keeps the start ambiguous
+(`task.remote_ambiguous`, refused as `launch_ambiguous`); only one with
+neither closes the task as never launched. If the
 seal cannot be made, the intent stays and the start is finished or closed
 once the host is reachable. The watcher finishes an intent by first asking
 the host's `status`: a recorded launch is the task's start, whatever role or
@@ -935,7 +937,9 @@ which fences any start still in flight for good: a later `prepare` or
 nothing is recovered or launched for a closed task, and a starter still in
 flight records nothing more. When the seal returns a launch
 the origin has not recorded yet, close records that agent as the task's
-first, so it is owned and released like any other. It then drains everything
+first, so it is owned and released like any other; when it shows a launch
+dispatched without a record, close journals `task.remote_ambiguous` right
+before its `task.closed`. It then drains everything
 the host published (gaps an interrupted filing left are skipped) and only
 then journals `task.closed` with `remote.final_seq`; an ordinary close
 succeeds only when everything through that sequence arrived. A starter that

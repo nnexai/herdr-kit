@@ -3012,6 +3012,110 @@ fn a_close_retires_the_remote_intent_on_every_durable_prefix() {
     assert!(kinds.iter().any(|k| k == "task.closed"), "{kinds:?}");
 }
 
+/// t9 finding 5: a launch dispatched after recovery's `status` found none,
+/// which failed without a record, shows in the seal: the start stays
+/// ambiguous and is never closed as never created.
+#[test]
+fn a_dispatch_after_status_keeps_the_launch_ambiguous_through_the_seal() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().lose_reply.push("prepare".into());
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    assert!(env.host_dir(&task).join("prepared.json").is_file());
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    let intent = state.intents.values().next().unwrap().clone();
+    // Recovery then seals instead of preparing again.
+    std::fs::write(&state.tasks[&task].brief, "Do other work").unwrap();
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "status",
+        served: true,
+        gate: gate.clone(),
+    });
+    let host = env.pinned(&ctx);
+    std::thread::scope(|scope| {
+        let recovery =
+            scope.spawn(|| super::remote_place::recover_intent(&ctx.paths, &host, &intent, &|| NOW));
+        // Served, its reply held: the exec took its own handle on the gate.
+        wait_until("the status", || {
+            env.w().execs.iter().any(|v| v == "status") && Arc::strong_count(&gate) > 2
+        });
+        env.w().fg_foreign = true;
+        let err = env
+            .pinned(&ctx)
+            .call("launch", &remote::task_arg(task.as_str()), None)
+            .unwrap_err();
+        assert_eq!(remote::refusal(&err), Some("launch_ambiguous"), "{err:#}");
+        assert!(!env.host_dir(&task).join("launch.json").exists());
+        release(&gate);
+        recovery.join().unwrap().unwrap();
+    });
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    let t = &state.tasks[&task];
+    assert_eq!(t.state, TaskState::Placed);
+    let reason = t.remote_ambiguous.as_deref().unwrap();
+    assert!(reason.contains("launch_ambiguous"), "{reason}");
+    assert!(state.intents.is_empty());
+    assert!(state.anomalies.is_empty(), "{:?}", state.anomalies);
+    assert!(kinds_of(&ctx, "task.closed").is_empty());
+    assert!(kinds_of(&ctx, "res.released").iter().all(|e| e.data["note"] != "never created"));
+    assert_eq!(env.w().terms["t1"].state, "live");
+    let err = place::task_send(&ctx, &person(), &task, "go on").unwrap_err();
+    assert_eq!(code(&err), "launch_ambiguous", "{err:#}");
+    place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    assert!(!env.tombstone_only(&task));
+    env.finish("t1");
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert!(env.tombstone_only(&task));
+    let w = env.w();
+    assert!(w.host_calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")));
+}
+
+/// t9 finding 5: a close whose seal shows a dispatched launch without a
+/// record makes the ambiguity durable right before the close.
+#[test]
+fn a_close_after_an_unrecorded_dispatch_records_the_ambiguity() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().fg_foreign = true;
+    env.w().lose_reply.push("launch".into());
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    assert_eq!(ctx.journal().unwrap().read_state().unwrap().intents.len(), 1);
+    assert!(kinds_of(&ctx, "task.remote_ambiguous").is_empty());
+    place::task_close(&ctx, &person(), &task, "not needed", None, false).unwrap();
+    let kinds = env.journal(&ctx);
+    let closed = kinds.iter().position(|k| k == "task.closed").unwrap();
+    assert_eq!(kinds[closed - 1], "task.remote_ambiguous", "{kinds:?}");
+    assert_eq!(kinds_of(&ctx, "task.remote_ambiguous").len(), 1);
+    let t = task_of(&ctx, &task);
+    assert_eq!(t.state, TaskState::Closed);
+    assert!(t.remote_ambiguous.as_deref().unwrap().contains("launch_ambiguous"));
+    assert_eq!(env.w().terms["t1"].state, "live");
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    assert!(!env.tombstone_only(&task));
+    env.finish("t1");
+    env.watch(&ctx, &mut core);
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert!(env.tombstone_only(&task));
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.intents.is_empty());
+    assert!(state.anomalies.is_empty(), "{:?}", state.anomalies);
+    let w = env.w();
+    assert!(w.host_calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")));
+}
+
 /// Finding 5: an unenroll whose reply was lost is never retried on trust:
 /// the retry names the explicit recoveries, and each side can forget the
 /// pairing alone. Seal tombstones never block unpairing.

@@ -34,7 +34,7 @@ use super::paths::CoordPaths;
 pub use super::kinds::Incarnation as HostIncarnation;
 
 /// The host protocol version both sides must speak.
-pub const PROTOCOL: u64 = 3;
+pub const PROTOCOL: u64 = 4;
 /// Seconds one host verb may take.
 pub const EXEC_SECS: u64 = 30;
 /// The largest blob chunk a host returns.
