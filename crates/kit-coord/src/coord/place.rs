@@ -115,10 +115,12 @@ pub(super) fn launch_failed(
         ws,
         task,
         &format!("launch failed: {error}"),
+        None,
     )
 }
 /// Close a task whose launch never happened and release its intents; a task
-/// closed meanwhile only has its intents released.
+/// closed meanwhile only has its intents released. `remote` is how a remote
+/// task's sealed host was settled.
 pub(super) fn abandon_launch(
     lock: &mut super::journal::Locked<'_>,
     actor: &super::kinds::Actor,
@@ -126,6 +128,7 @@ pub(super) fn abandon_launch(
     ws: &WsId,
     task: &TaskId,
     reason: &str,
+    remote: Option<super::kinds::RemoteClose>,
 ) -> Result<()> {
     let mut entries = Vec::new();
     if lock
@@ -140,7 +143,7 @@ pub(super) fn abandon_launch(
             Kind::TaskClosed {
                 reason: reason.into(),
                 outcome: Some(TaskOutcome::Abandoned),
-                remote: None,
+                remote,
             },
         ));
     }

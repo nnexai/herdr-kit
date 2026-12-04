@@ -33,7 +33,7 @@ use super::paths::CoordPaths;
 pub use super::kinds::Incarnation as HostIncarnation;
 
 /// The host protocol version both sides must speak.
-pub const PROTOCOL: u64 = 2;
+pub const PROTOCOL: u64 = 3;
 /// Seconds one host verb may take.
 pub const EXEC_SECS: u64 = 30;
 /// The largest blob chunk a host returns.
@@ -446,22 +446,12 @@ const BEFORE_DISPATCH: &[&str] = &[
     "task_sealed",
     "not_prepared",
 ];
-/// Whether `e` proves a start request left nothing running: it never
-/// reached the host, or the host refused it before it could launch. Any
-/// other answer, even a signed error, may follow a started agent.
+/// Whether `e` is a host refusal of a start request given before anything
+/// could launch. It decides nothing alone: a task is closed for a failed
+/// start only once a `seal` reply shows no launch.
 pub fn before_dispatch(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<NotSent>().is_some()
-        || refusal(e).is_some_and(|code| BEFORE_DISPATCH.contains(&code))
+    refusal(e).is_some_and(|code| BEFORE_DISPATCH.contains(&code))
 }
-/// The request was never handed to the transport.
-#[derive(Debug)]
-pub struct NotSent(pub String);
-impl std::fmt::Display for NotSent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for NotSent {}
 
 /// What the origin knows about the machines added to its core.
 #[derive(Clone, Debug, Default)]
@@ -600,7 +590,7 @@ impl Host {
         let body = body.unwrap_or_default();
         ensure!(body.len() <= MAX_BODY, "request body exceeds 1 MiB");
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|e| NotSent(format!("no randomness: {e}")))?;
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
         let header = Header {
             v: PROTOCOL,
             origin: self.origin.clone(),

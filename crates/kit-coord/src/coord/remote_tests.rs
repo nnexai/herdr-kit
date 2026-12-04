@@ -700,6 +700,21 @@ impl Env {
             .join(ORIGIN)
             .join(task.as_str())
     }
+    /// Whether the host keeps nothing of the task but its seal.
+    fn tombstone_only(&self, task: &TaskId) -> bool {
+        let names: Vec<_> = std::fs::read_dir(self.host_dir(task))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names == ["sealed.json"]
+    }
+    /// The roles host B allows this origin.
+    fn allow_roles(&self, roles: &[&str]) {
+        let path = CoordPaths::new(self.b.path()).dir.join("delegate.json");
+        let mut delegation: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        delegation["origins"][ORIGIN]["roles"] = json!(roles);
+        std::fs::write(&path, delegation.to_string()).unwrap();
+    }
     /// The delegate's own `kit-coord report` or `note` on host B.
     fn file(&self, filing: Filing<'_>) -> Result<Value> {
         let ctx = self.host();
@@ -1135,7 +1150,7 @@ fn close_while_disconnected_is_refused_or_discards_explicitly() {
     let mut core = Core::new("development".into(), 0);
     env.watch(&ctx, &mut core);
     assert!(task_of(&ctx, &task).remote_cleanup.is_none());
-    assert!(!env.host_dir(&task).exists());
+    assert!(env.tombstone_only(&task));
     assert!(kinds_of(&ctx, "task.reported").is_empty());
 }
 
@@ -1575,7 +1590,7 @@ fn release_retains_remote_panes_and_cleans_up_once_the_agent_ends() {
         // The person ends the pane.
         env.finish("t1");
         env.watch(&ctx, &mut core);
-        assert!(!env.host_dir(&task).exists());
+        assert!(env.tombstone_only(&task));
         assert!(task_of(&ctx, &task).remote_cleanup.is_none());
         env.watch(&ctx, &mut core);
         let state = j.read_state().unwrap();
@@ -2540,3 +2555,115 @@ fn unenrolment_removes_both_keys_over_the_signed_channel() {
     host::pair(&hctx, ORIGIN, &file).unwrap();
     env.enroll(&ctx, &file).unwrap();
 }
+
+/// Finding 1: a close while the link is down, then cleanup on reconnect,
+/// keeps the seal as a tombstone: a starter that resumes afterwards is
+/// refused before anything runs.
+#[test]
+fn a_stale_starter_after_close_and_cleanup_is_refused_before_dispatch() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "prepare",
+        served: false,
+        gate: gate.clone(),
+    });
+    let args = env.args(&ws, "coord-default");
+    std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the prepare", || env.w().execs.iter().any(|v| v == "prepare"));
+        env.w().machine_state = "unreachable".into();
+        place::task_close(&ctx, &person(), &task, "not needed", None, true).unwrap();
+        env.w().machine_state = "connected".into();
+        let mut core = Core::new("development".into(), 0);
+        env.watch(&ctx, &mut core);
+        assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+        assert!(env.tombstone_only(&task));
+        release(&gate);
+        let err = starter.join().unwrap().unwrap_err();
+        assert_eq!(code(&err), "task_sealed", "{err:#}");
+    });
+    let err = env
+        .pinned(&ctx)
+        .call("launch", &remote::task_arg(task.as_str()), None)
+        .unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("task_sealed"));
+    assert_eq!(env.runs(), 0);
+    assert!(env.tombstone_only(&task));
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.intents.is_empty());
+    assert_eq!(state.tasks[&task].state, TaskState::Closed);
+}
+
+/// Finding 2: recovery reads what the host recorded before anything it
+/// would admit now. A status request that never arrived proves nothing; a
+/// recorded launch is the task's even after its role was disallowed, and
+/// what the original agent filed arrives.
+#[test]
+fn recovery_records_a_proven_launch_whatever_the_host_admits_now() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().lose_reply.push("launch".into());
+    place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    env.report(question("red or blue?"));
+    env.allow_roles(&["claude-role"]);
+    env.w().fail_once.push("status".into());
+    env.later(130_000);
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    assert_eq!(task_of(&ctx, &task).state, TaskState::Placed);
+    assert!(kinds_of(&ctx, "task.closed").is_empty());
+    assert_eq!(ctx.journal().unwrap().read_state().unwrap().intents.len(), 1);
+    for _ in 0..2 {
+        env.later(60_000);
+        env.watch(&ctx, &mut core);
+    }
+    let t = task_of(&ctx, &task);
+    assert_ne!(t.state, TaskState::Closed);
+    assert_eq!(t.remote_binding.unwrap().incarnation.pid, std::process::id());
+    assert!(kinds_of(&ctx, "task.closed").is_empty());
+    assert_eq!(kinds_of(&ctx, "task.reported").len(), 1);
+    assert_eq!(t.blocked.unwrap().text, "red or blue?");
+    assert_eq!(env.runs(), 1);
+}
+
+/// Finding 2: a refused start is closed only from a seal reply without a
+/// launch. While the seal cannot be made the intent stays; recovery seals
+/// and then closes the task as never launched.
+#[test]
+fn a_refused_start_closes_only_after_a_seal_without_a_launch() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    // A folder hello accepts and prepare refuses: it is not canonical.
+    let link = env.repo.with_file_name("link");
+    std::os::unix::fs::symlink(&env.repo, &link).unwrap();
+    env.w().spaces[0].folder = link.to_string_lossy().into_owned();
+    env.w().fail_once.push("seal".into());
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    assert_eq!(task_of(&ctx, &task).state, TaskState::Placed);
+    assert_eq!(ctx.journal().unwrap().read_state().unwrap().intents.len(), 1);
+    env.later(130_000);
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    let t = task_of(&ctx, &task);
+    assert_eq!(t.state, TaskState::Closed);
+    assert_eq!(t.outcome, Some(super::kinds::TaskOutcome::Abandoned));
+    assert!(ctx.journal().unwrap().read_state().unwrap().intents.is_empty());
+    assert!(env.host_dir(&task).join("sealed.json").is_file());
+    // A starter refused with a reachable host closes once the seal answered.
+    env.w().execs.clear();
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_cwd_not_allowed", "{err:#}");
+    assert_eq!(env.w().execs, ["hello", "prepare", "seal"]);
+    assert_eq!(task_of(&ctx, &TaskId::new(&ws, 2)).state, TaskState::Closed);
+    assert_eq!(env.runs(), 0);
+}
+

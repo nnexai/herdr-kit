@@ -778,7 +778,7 @@ no records of the origin's tasks (`remote_tasks_remain`), then the origin
 deletes its own key and entry. With the host unreachable, delete the key
 files and entries on both sides by hand.
 
-**Protocol 2.** Standard input carries one header line
+**Protocol 3.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`
 and then exactly `body_len` body bytes; the MAC is HMAC-SHA256 over the
 header without it. Before acting the host checks, in order: the header and
@@ -794,14 +794,15 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | Verb | Effect |
 |---|---|
 | `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache and whether their program is pinned, allowed roots. An origin the host cannot authenticate is not enrolled. |
-| `prepare` | Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`, and a sealed task is never newly prepared (`task_sealed`). |
-| `launch` | Under the task lock: marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. A recorded launch is only returned again. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
+| `prepare` | Refuses a sealed task first (`task_sealed`), prepared or not. Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`. |
+| `launch` | Under the task lock: returns a recorded launch again; refuses a dispatched launch without a record (`launch_ambiguous`), then a sealed task (`task_sealed`). Otherwise marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
+| `status` | Read-only, under the task lock: the launch record (as `seal` returns it), whether a launch was dispatched, and the seal. It checks neither role nor cwd, so what the host recorded is readable whatever it would admit now. |
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. |
-| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared (the seal stays as its tombstone). Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
-| `forget` | Removes the task's host records once its outbox is empty (or, sealed, discarded) and its agent no longer runs. |
-| `unpair` | Deletes the origin's key once no task of it has host records here; the origin then forgets the machine. |
+| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
+| `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded) and its agent no longer runs. The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
+| `unpair` | Deletes the origin's key once no task of it holds more than its tombstone; tombstones stay, so a later pairing of the same origin still honours them. The origin then forgets the machine. |
 
 A remote agent's *incarnation* is its local terminal, pid, terminal creation
 time, process start time and host boot id. Creation time and labels survive a
@@ -825,11 +826,18 @@ role, brief digest) before any host call that acts. Then `prepare` and
 `task.remote_prepared` (canonical cwd, checkout, pinned program), `launch`,
 and `res.created` with `task.started` in one append; the tab intent is
 consumed only by that start. Finally the tab is renamed only when it holds
-exactly this terminal, and the session is recorded. A host refusal given
-before anything could launch closes the task. A failure that may have
-reached the host keeps the intent: the watcher later repeats the idempotent
-`prepare` and `launch` from the recorded placement only, never from the
-workstream's current folder, and records the original incarnation. When a
+exactly this terminal, and the session is recorded. Any failure keeps the
+intent, and a refusal alone decides nothing: the starter or the watcher
+seals the host, and only a seal reply without a launch closes the task as
+never launched (one with a launch records that agent as the task's). If the
+seal cannot be made, the intent stays and the start is finished or closed
+once the host is reachable. The watcher finishes an intent by first asking
+the host's `status`: a recorded launch is the task's start, whatever role or
+folder the host would admit now, and a launch dispatched without a record
+is ambiguous. Only then does it repeat the idempotent `prepare` and `launch`
+from the recorded placement only, never from the workstream's current
+folder, and record the original incarnation. A request that could not be
+sent proves nothing and keeps the intent. When a
 host restart revived it as another process first, the original is still
 recorded and the task goes dormant (`replaced_after_restart`): what it filed
 arrives, and the replacement is never sent to or ended. A launch that may
@@ -895,8 +903,8 @@ Neither closes a question or blocked episode. `task.sent` closes only what
 open.
 
 **Close.** Closing a remote task takes the drain lock and seals the host,
-which fences any start still in flight: a later `prepare` or `launch` is
-refused, and the starter abandons its intent. When the seal returns a launch
+which fences any start still in flight for good: a later `prepare` or
+`launch` is refused, and the starter abandons its intent. When the seal returns a launch
 the origin has not recorded yet, close records that agent as the task's
 first, so it is owned and released like any other. It then drains everything
 the host published (gaps an interrupted filing left are skipped) and only

@@ -323,6 +323,107 @@ fn record_start(
     Ok(true)
 }
 
+/// The host's `status` reply: what it durably recorded of a task's start.
+#[derive(Deserialize)]
+struct Status {
+    started: Option<Started>,
+    dispatched: bool,
+}
+
+/// Record a launch the host reports as the task's start, dormant at once
+/// when a host restart revived the original as another process: what it
+/// filed still drains against the original, and the replacement is never
+/// sent to or ended. Returns whether it recorded.
+fn record_launch(
+    j: &Journal,
+    actor: &Actor,
+    now: u64,
+    host: &Host,
+    task: &TaskId,
+    started: &Started,
+) -> Result<bool> {
+    let replaced = host.verify(task.as_str())?.state == "replaced";
+    record_start(&mut j.lock()?, actor, now, host, task, started, replaced)
+}
+
+/// Prepare and launch a task on its host from its recorded placement, and
+/// journal what the host prepared. The outer error is local; the inner one
+/// is the host's answer to `prepare` or `launch`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_launch(
+    j: &Journal,
+    actor: &Actor,
+    now: &dyn Fn() -> u64,
+    host: &Host,
+    ws: &WsId,
+    task: &TaskId,
+    p: &RemotePlacement,
+    title: &str,
+    brief: &[u8],
+) -> Result<Result<Started>> {
+    let prepared = match prepare(host, task, ws, p, title, brief) {
+        Ok(prepared) => prepared,
+        Err(e) => return Ok(Err(e)),
+    };
+    if p.checkout.is_none() {
+        j.lock()?.append(
+            actor,
+            now(),
+            vec![(
+                Some(ws.clone()),
+                Some(task.clone()),
+                Kind::TaskRemotePrepared {
+                    cwd: prepared.cwd.clone(),
+                    checkout: prepared.checkout.clone(),
+                    exe: prepared.exe.clone(),
+                },
+            )],
+        )?;
+    }
+    Ok(host
+        .call_as::<LaunchReply>("launch", &remote::task_arg(task.as_str()), None)
+        .map(|reply| Started {
+            prepared,
+            launch: reply.launch,
+        }))
+}
+
+/// Settle a start the host refused before anything could launch. Only a
+/// signed `seal` reply decides, and the seal fences every later prepare and
+/// launch: a launch it names is recorded as the task's; with none the task
+/// is closed as never launched, and its host cleanup follows from that
+/// close. A seal that fails decides nothing and the intent stays. Returns
+/// the launch the seal named.
+fn seal_then_decide(
+    j: &Journal,
+    actor: &Actor,
+    now: &dyn Fn() -> u64,
+    host: &Host,
+    ws: &WsId,
+    task: &TaskId,
+    reason: &str,
+) -> Result<Option<Started>> {
+    let sealed: SealReply = host.call_as("seal", &remote::task_arg(task.as_str()), None)?;
+    if let Some(started) = sealed.started {
+        record_launch(j, actor, now(), host, task, &started)?;
+        return Ok(Some(started));
+    }
+    let mut lock = j.lock()?;
+    let unsettled = lock
+        .state()
+        .intents
+        .values()
+        .any(|i| i.task.as_ref() == Some(task) && i.r.remote.is_some());
+    if unsettled {
+        let close = RemoteClose {
+            final_seq: Some(sealed.final_seq),
+            discard_unread: false,
+        };
+        place::abandon_launch(&mut lock, actor, now(), ws, task, reason, Some(close))?;
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn task_start(
     ctx: &Ctx,
@@ -480,40 +581,23 @@ pub fn task_start(
     l.append(&c.actor(), ctx.now(), items)?;
     drop(l);
 
-    // A refusal before anything could launch closes the task. Any other
-    // failure keeps the intent: reconcile finishes it from the recorded placement.
-    let unsettled = |e: anyhow::Error| {
-        if remote::before_dispatch(&e) {
-            let e = passed_on(e);
-            match place::launch_failed(ctx, &j, c, &ws, &id, &e) {
-                Ok(()) => e,
-                Err(journal) => journal,
-            }
-        } else {
-            refuse(
-                "remote_unreachable",
-                format!(
-                    "{} did not settle the start of {}; it is finished or retained when the host is reachable: {e:#}",
-                    host.machine,
-                    id.as_str()
-                ),
-            )
-        }
+    // A refusal decides nothing alone: only a seal reply without a launch
+    // closes the task. Any other failure keeps the intent, and the watcher
+    // finishes it from the recorded placement.
+    let unreachable = |e: anyhow::Error| {
+        refuse(
+            "remote_unreachable",
+            format!(
+                "{} did not settle the start of {}; it is finished or closed when the host is reachable: {e:#}",
+                host.machine,
+                id.as_str()
+            ),
+        )
     };
-    let prepared = prepare(&host, &id, &ws, &placement, &title, input.as_bytes())
-        .map_err(unsettled)?;
-    j.lock()?.append(
-        &c.actor(),
-        ctx.now(),
-        vec![entry(Kind::TaskRemotePrepared {
-            cwd: prepared.cwd.clone(),
-            checkout: prepared.checkout.clone(),
-            exe: prepared.exe.clone(),
-        })],
-    )?;
-    let launched = match host.call_as::<LaunchReply>("launch", &remote::task_arg(id.as_str()), None)
-    {
-        Ok(reply) => reply.launch,
+    let now = || ctx.now();
+    let (title, brief) = (title.as_str(), input.as_bytes());
+    let started = match prepare_and_launch(&j, &c.actor(), &now, &host, &ws, &id, &placement, title, brief)? {
+        Ok(started) => started,
         Err(e) if remote::refusal(&e) == Some("launch_ambiguous") => {
             let reason = format!("{e:#}");
             j.lock()?.append(
@@ -525,11 +609,16 @@ pub fn task_start(
             )?;
             return Err(refuse("launch_ambiguous", reason));
         }
-        Err(e) => return Err(unsettled(e)),
-    };
-    let started = Started {
-        prepared,
-        launch: launched,
+        Err(e) if remote::before_dispatch(&e) => {
+            let e = passed_on(e);
+            let reason = format!("launch failed: {e:#}");
+            match seal_then_decide(&j, &c.actor(), &now, &host, &ws, &id, &reason) {
+                Ok(Some(started)) => started,
+                Ok(None) => return Err(e),
+                Err(seal) => return Err(unreachable(seal)),
+            }
+        }
+        Err(e) => return Err(unreachable(e)),
     };
     // A close that sealed the host meanwhile recorded this agent itself.
     {
@@ -572,10 +661,14 @@ pub fn task_start(
     }))
 }
 
-/// Finish a remote tab intent the starting command left behind, from its
-/// recorded placement only: the idempotent `prepare` and `launch` return
-/// what the host recorded, and only the original incarnation is recorded as
-/// the task's. A revived or unrecorded agent is never owned.
+/// Finish a remote tab intent the starting command left behind. What the
+/// host durably recorded decides first, whatever it would admit now: a
+/// recorded launch is the task's start, and a launch dispatched without a
+/// record is ambiguous. Only then are the idempotent `prepare` and `launch`
+/// repeated from the recorded placement, never from the workstream's
+/// current folder. A refusal closes the task only through a seal reply
+/// without a launch; any other failure, a request never sent included,
+/// keeps the intent for the next pass.
 pub fn recover_intent(
     paths: &CoordPaths,
     host: &Host,
@@ -593,58 +686,37 @@ pub fn recover_intent(
     let Some(t) = state.tasks.get(task).filter(|t| t.state == TaskState::Placed) else {
         return Ok(());
     };
-    let entry = |kind: Kind| (Some(ws.clone()), Some(task.clone()), kind);
     let actor = Actor::Watcher;
-    let brief = std::fs::read(&t.brief)?;
-    let abandon = |reason: String| -> Result<()> {
-        let mut lock = j.lock()?;
-        if lock.state().intents.contains_key(&intent.seq) {
-            place::abandon_launch(&mut lock, &actor, now(), ws, task, &reason)?;
-        }
-        Ok(())
-    };
-    if sha256_hex(&brief) != p.brief_sha256 {
-        return abandon("the brief changed after placement".into());
-    }
-    let prepared = match prepare(host, task, ws, p, &t.title, &brief) {
-        Ok(prepared) => prepared,
-        Err(e) if remote::before_dispatch(&e) => return abandon(format!("launch failed: {e:#}")),
-        Err(e) => return Err(e),
-    };
-    if p.checkout.is_none() {
+    let ambiguous = |reason: String| -> Result<()> {
         j.lock()?.append(
             &actor,
             now(),
-            vec![entry(Kind::TaskRemotePrepared {
-                cwd: prepared.cwd.clone(),
-                checkout: prepared.checkout.clone(),
-                exe: prepared.exe.clone(),
-            })],
+            vec![(Some(ws.clone()), Some(task.clone()), Kind::TaskRemoteAmbiguous { reason })],
         )?;
-    }
-    let ambiguous = |reason: String| -> Result<()> {
-        j.lock()?
-            .append(&actor, now(), vec![entry(Kind::TaskRemoteAmbiguous { reason })])?;
         Ok(())
     };
-    let launched = match host.call_as::<LaunchReply>("launch", &remote::task_arg(task.as_str()), None) {
-        Ok(reply) => reply.launch,
-        Err(e) if remote::refusal(&e) == Some("launch_ambiguous") => {
-            return ambiguous(format!("{e:#}"));
-        }
-        Err(e) if remote::before_dispatch(&e) => return abandon(format!("launch failed: {e:#}")),
-        Err(e) => return Err(e),
-    };
-    // A host restart revived the original as another process: the original
-    // is still recorded, so what it filed drains against it, and the task is
-    // dormant at once, so the replacement is never sent to or ended.
-    let replaced = host.verify(task.as_str())?.state == "replaced";
-    let started = Started {
-        prepared,
-        launch: launched,
-    };
-    record_start(&mut j.lock()?, &actor, now(), host, task, &started, replaced)?;
-    Ok(())
+    let status: Status = host.call_as("status", &remote::task_arg(task.as_str()), None)?;
+    if let Some(started) = status.started {
+        return record_launch(&j, &actor, now(), host, task, &started).map(drop);
+    }
+    if status.dispatched {
+        return ambiguous(format!(
+            "{} dispatched a launch of {} without a recorded outcome (launch_ambiguous); it is never bound",
+            host.machine,
+            task.as_str()
+        ));
+    }
+    let refused = |reason: String| seal_then_decide(&j, &actor, now, host, ws, task, &reason).map(drop);
+    let brief = std::fs::read(&t.brief)?;
+    if sha256_hex(&brief) != p.brief_sha256 {
+        return refused("the brief changed after placement".into());
+    }
+    match prepare_and_launch(&j, &actor, now, host, ws, task, p, &t.title, &brief)? {
+        Ok(started) => record_launch(&j, &actor, now(), host, task, &started).map(drop),
+        Err(e) if remote::refusal(&e) == Some("launch_ambiguous") => ambiguous(format!("{e:#}")),
+        Err(e) if remote::before_dispatch(&e) => refused(format!("launch failed: {e:#}")),
+        Err(e) => Err(e),
+    }
 }
 
 /// The task's app tab once the app shows exactly our terminal in one tab of
@@ -910,8 +982,7 @@ pub fn task_close(
             .values()
             .any(|i| i.task.as_ref() == Some(&t.id) && i.r.remote.is_some());
         if unrecorded {
-            let replaced = host.verify(t.id.as_str()).map_err(passed_on)?.state == "replaced";
-            record_start(&mut j.lock()?, &c.actor(), ctx.now(), &host, &t.id, started, replaced)?;
+            record_launch(j, &c.actor(), ctx.now(), &host, &t.id, started).map_err(passed_on)?;
         }
     }
     let last = sealed.final_seq;
@@ -938,17 +1009,13 @@ pub fn task_close(
     Ok(json!({"seq": seq, "checks": checks, "remote_final_seq": last}))
 }
 
-/// Remove a closed or released remote task's host records once its host is
-/// reachable and its agent no longer runs; a sealed task closed without
-/// reading discards what is left. Its tab is then released: what remains of
-/// the pane is the person's.
+/// Remove a closed remote task's host records once its host is reachable
+/// and its agent no longer runs; a task closed without reading discards
+/// what is left. The host keeps the task's seal as its tombstone. Its tab is
+/// then released: what remains of the pane is the person's.
 pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
-    let discard = t.remote_close.as_ref().is_some_and(|c| c.discard_unread);
-    if discard {
-        host.call("seal", &remote::task_arg(t.id.as_str()), None)?;
-    }
     let mut args = remote::task_arg(t.id.as_str());
-    if discard {
+    if t.remote_close.as_ref().is_some_and(|c| c.discard_unread) {
         args.push(("discard", "1".into()));
     }
     host.call("forget", &args, None)?;

@@ -49,8 +49,8 @@ const MAX_OUTBOX_BYTES: u64 = 50 * 1024 * 1024;
 const NONCE_TTL_MS: u64 = 2 * MAX_SKEW_MS;
 /// The verbs `serve` knows.
 const VERBS: &[&str] = &[
-    "hello", "prepare", "launch", "verify", "session", "drain", "blob", "ack", "seal", "forget",
-    "unpair",
+    "hello", "prepare", "launch", "status", "verify", "session", "drain", "blob", "ack", "seal",
+    "forget", "unpair",
 ];
 
 fn refuse(code: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -544,9 +544,10 @@ fn dispatch(s: &Served<'_>, core: &CoreInfo, h: &Header, body: &[u8]) -> Result<
             num("len")?,
         ),
         "ack" => ack(s, &task()?, num("upto")?),
+        "status" => status(s, &task()?),
         "seal" => seal(s, &task()?),
         "forget" => forget(s, &task()?, h.args.get("discard").is_some_and(|d| d == "1")),
-        "unpair" => unpair(s),
+        "unpair" => forget_key(s.ctx, &s.id),
         _ => Err(refuse("invalid_request", "unknown verb")),
     }
 }
@@ -563,18 +564,37 @@ pub fn pair(ctx: &Ctx, origin: &str, key_file: &Path) -> Result<Value> {
     Ok(json!({ "origin": origin, "fingerprint": key.fingerprint() }))
 }
 
-/// `unpair`: forget this origin's key once no task of it has records here.
-fn unpair(s: &Served<'_>) -> Result<Value> {
-    for entry in fs::read_dir(s.root())? {
-        if entry?.file_type()?.is_dir() {
-            return Err(refuse(
-                "remote_tasks_remain",
-                "this host still holds records of the origin's tasks",
-            ));
+/// Forget an origin's key once no task directory of it holds more than its
+/// seal tombstone. Tombstones stay: task ids are never reused per origin, so
+/// a later pairing of the same origin still honours them.
+fn forget_key(ctx: &Ctx, origin: &str) -> Result<Value> {
+    if holds_records(&ctx.paths.dir.join("remote").join(origin))? {
+        return Err(refuse(
+            "remote_tasks_remain",
+            "this host still holds records of the origin's tasks",
+        ));
+    }
+    remote::remove_key(&remote::host_key_path(&ctx.paths, origin))?;
+    Ok(json!({ "origin": origin, "unpaired": true }))
+}
+/// Whether some task directory under an origin's `root` holds more than its seal.
+fn holds_records(root: &Path) -> Result<bool> {
+    let tasks = match fs::read_dir(root) {
+        Ok(tasks) => tasks,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for task in tasks {
+        let task = task?;
+        if task.file_type()?.is_dir() {
+            for record in fs::read_dir(task.path())? {
+                if record?.file_name() != "sealed.json" {
+                    return Ok(true);
+                }
+            }
         }
     }
-    remote::remove_key(&remote::host_key_path(&s.ctx.paths, &s.id))?;
-    Ok(json!({ "unpaired": true }))
+    Ok(false)
 }
 
 fn hello(s: &Served<'_>, core: &CoreInfo) -> Result<Value> {
@@ -730,6 +750,10 @@ fn prepare(
     let (cwd, checkout) = allowed_cwd(s, cwd)?;
     let sha = sha256_hex(input);
     let _lock = s.lock(task)?;
+    // A closed task stays closed, prepared or not: its seal is permanent.
+    if s.sealed(task)?.is_some() {
+        return Err(refuse("task_sealed", "the task was closed"));
+    }
     let dir = s.dir(task);
     if let Some(p) = read_json::<Prepared>(&dir.join("prepared.json"))? {
         if p.ws != ws
@@ -745,10 +769,6 @@ fn prepare(
             ));
         }
         return prepare_reply(s, &p, &role);
-    }
-    // A task closed before it was prepared stays closed: its seal is a tombstone.
-    if s.sealed(task)?.is_some() {
-        return Err(refuse("task_sealed", "the task was closed"));
     }
     ensure_dir_private(&dir)?;
     let session = match role.session {
@@ -1131,43 +1151,53 @@ fn ack(s: &Served<'_>, task: &TaskId, upto: u64) -> Result<Value> {
 /// Accept no more filings, preparations or launches for a task; the reply
 /// names the last entry the outbox published or the origin acknowledged,
 /// never a number a filing reserved without publishing, and the launch
-/// record if the agent was launched. A task never prepared keeps the seal as
-/// its tombstone. Idempotent.
+/// record if the agent was launched. The seal is permanent: `forget` keeps
+/// it as the task's tombstone. Idempotent.
 fn seal(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let _lock = s.lock(task)?;
+    let sealed = sealed_locked(s, task)?;
+    Ok(json!({ "final_seq": sealed.final_seq, "started": started(s, task)? }))
+}
+/// The task's seal, written now if it has none. The caller holds the task lock.
+fn sealed_locked(s: &Served<'_>, task: &TaskId) -> Result<Sealed> {
+    if let Some(sealed) = s.sealed(task)? {
+        return Ok(sealed);
+    }
     let dir = s.dir(task);
-    let sealed = match s.sealed(task)? {
-        Some(sealed) => sealed,
-        None => {
-            ensure_dir_private(&dir)?;
-            let sealed = Sealed {
-                final_seq: s.published_through(task)?,
-            };
-            write_json(&dir.join("sealed.json"), &sealed)?;
-            sealed
-        }
+    ensure_dir_private(&dir)?;
+    let sealed = Sealed {
+        final_seq: s.published_through(task)?,
     };
-    let started = match s.launched(task)? {
+    write_json(&dir.join("sealed.json"), &sealed)?;
+    Ok(sealed)
+}
+/// The recorded launch with what was prepared for it, or null.
+fn started(s: &Served<'_>, task: &TaskId) -> Result<Value> {
+    Ok(match s.launched(task)? {
         Some(launch) => json!({ "prepared": start_reply(s, &s.prepared(task)?), "launch": launch }),
         None => Value::Null,
-    };
-    Ok(json!({ "final_seq": sealed.final_seq, "started": started }))
+    })
 }
 
-/// Remove a task's records once its outbox is empty (or, for a sealed task
-/// the origin closed without reading, discarded) and its agent no longer runs.
+/// What the host durably recorded of a task's start, read under its lock and
+/// never changed: the launch record (as `seal` returns it), whether a launch
+/// was dispatched, and the seal. It checks neither role nor cwd.
+fn status(s: &Served<'_>, task: &TaskId) -> Result<Value> {
+    let _lock = s.lock(task)?;
+    Ok(json!({
+        "started": started(s, task)?,
+        "dispatched": s.dispatched(task)?,
+        "sealed": s.sealed(task)?.map(|sealed| sealed.final_seq),
+    }))
+}
+
+/// Remove a closed task's records once its outbox is empty (or, closed
+/// without reading, discarded) and its agent no longer runs. The task is
+/// sealed first if it is not yet, and the seal stays as its tombstone, so
+/// nothing is ever prepared or launched for it again.
 fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
     let _lock = s.lock(task)?;
-    let dir = s.dir(task);
-    if !dir.exists() {
-        return Ok(json!({ "forgotten": true }));
-    }
-    if discard && s.sealed(task)?.is_none() {
-        return Err(refuse(
-            "invalid_request",
-            "only a sealed task's entries are discarded",
-        ));
-    }
+    sealed_locked(s, task)?;
     if !discard && !s.outbox_entries(task)?.is_empty() {
         return Err(refuse(
             "outbox_not_empty",
@@ -1180,8 +1210,20 @@ fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
             return Err(refuse("terminal_live", "the bound agent is still running"));
         }
     }
+    let dir = s.dir(task);
     no_links(&dir, SymlinkMessage::WithPath)?;
-    fs::remove_dir_all(&dir)?;
+    for record in fs::read_dir(&dir)? {
+        let record = record?;
+        if record.file_name() == "sealed.json" {
+            continue;
+        }
+        if record.file_type()?.is_dir() {
+            fs::remove_dir_all(record.path())?;
+        } else {
+            fs::remove_file(record.path())?;
+        }
+    }
+    File::open(&dir)?.sync_all()?;
     Ok(json!({ "forgotten": true }))
 }
 
