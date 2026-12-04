@@ -1614,6 +1614,49 @@ fn release_retains_remote_panes_and_cleans_up_once_the_agent_ends() {
     }
 }
 
+/// A Herdr core restart on the host revives a closed task's agent as another
+/// process: the bound incarnation is gone, yet the revived agent still works
+/// in the person's pane. Cleanup waits for it like for the bound agent; only
+/// once it ended are the records removed and the tab released.
+#[test]
+fn cleanup_waits_for_a_revived_terminal_of_the_task() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    env.report(done("finished"));
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    env.revive("t1");
+    let tab_released = || {
+        ctx.journal()
+            .unwrap()
+            .read_state()
+            .unwrap()
+            .resources
+            .iter()
+            .filter(|r| r.task.as_ref() == Some(&task) && r.r.r#type == ResType::Tab)
+            .all(|r| r.released)
+    };
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    let err = env
+        .pinned(&ctx)
+        .call("forget", &remote::task_arg(task.as_str()), None)
+        .unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("terminal_live"));
+    assert!(!env.tombstone_only(&task));
+    assert!(env.host_dir(&task).join("launch.json").exists());
+    assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+    assert!(!tab_released());
+    // The person ends the revived agent's pane.
+    env.finish("t1");
+    env.watch(&ctx, &mut core);
+    assert!(env.tombstone_only(&task));
+    assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+    assert!(tab_released());
+    assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill")));
+}
+
 /// Fault 10: no nudge while the outbox is ahead of the journal, and a later
 /// generic blocked report keeps the question the person must answer.
 #[test]

@@ -810,7 +810,7 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. A blob that is missing, not a regular file, or reached through a symlink is `blob_unavailable`; it is never read through a link. |
 | `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
-| `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded) and its agent no longer runs. The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
+| `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded) and no terminal on the host labelled for this origin and task still runs: the bound agent, one a Herdr restart revived or replaced, or one never bound (`terminal_live` otherwise). The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
 | `unpair` | Deletes the origin's key once no task of it holds more than its tombstone; tombstones stay, so a later pairing of the same origin still honours them. The origin then forgets the machine. |
 
 A remote agent's *incarnation* is its local terminal, pid, terminal creation
@@ -925,9 +925,10 @@ succeeds only when everything through that sequence arrived. A starter that
 finishes after the close appends nothing. An unreachable host is refused
 (`remote_unreachable`) unless the person passes `--discard-unread`. Every
 remote close, ordinary or discarding, leaves `remote_cleanup` pending in the
-journal: the watcher retries the host's `forget` until the agent no longer
-runs (it exited, or the person closed the pane), then records the cleanup
-and releases the tab. The host keeps the task's seal as its tombstone.
+journal: the watcher retries the host's `forget` until no terminal of the
+task runs there any more (the agent exited, or the person closed the pane;
+an agent a Herdr restart revived counts as running), then records the
+cleanup and releases the tab. The host keeps the task's seal as its tombstone.
 
 **Release.** Release never ends a remote delegate's pane. Ending or parking
 the last pane of a Space makes Herdr close that Space, Herdr has no

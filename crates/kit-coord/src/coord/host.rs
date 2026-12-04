@@ -271,6 +271,20 @@ impl<'a> Served<'a> {
             && term.label("coord.task") == Some(p.task.as_str())
             && term.label("coord.ws") == Some(p.ws.as_str())
     }
+    /// The terminals on this host labelled for this origin's `task`, live
+    /// or not: the bound incarnation, a replacement or one never bound.
+    fn task_terms(&self, task: &TaskId) -> Result<Vec<Term>> {
+        let hc = &self.ctx.hc;
+        let mut terms = Vec::new();
+        for address in hc.list(false, Some(("coord.task", task.as_str())))? {
+            if let Some(term) = hc.get(&address)? {
+                if term.label("coord.origin") == Some(self.id.as_str()) {
+                    terms.push(term);
+                }
+            }
+        }
+        Ok(terms)
+    }
     /// The live process of `term` as an incarnation.
     fn incarnation(term: &Term) -> Result<HostIncarnation> {
         let pid = term.pid.context("terminal has no process")?;
@@ -959,17 +973,14 @@ fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
         return Err(refuse("task_sealed", "the task was closed"));
     }
     let p = s.prepared(task)?;
-    let hc = &s.ctx.hc;
-    for address in hc.list(false, Some(("coord.task", task.as_str())))? {
-        if hc.get(&address)?.is_some_and(|t| s.labelled(&t, &p)) {
-            return Err(refuse(
-                "launch_ambiguous",
-                format!(
-                    "a terminal for {} exists without a recorded launch; it is never bound",
-                    task.as_str()
-                ),
-            ));
-        }
+    if s.task_terms(task)?.iter().any(|t| s.labelled(t, &p)) {
+        return Err(refuse(
+            "launch_ambiguous",
+            format!(
+                "a terminal for {} exists without a recorded launch; it is never bound",
+                task.as_str()
+            ),
+        ));
     }
     let spec = RunSpec {
         on: None,
@@ -997,7 +1008,7 @@ fn launch_task(s: &Served<'_>, task: &TaskId) -> Result<Value> {
             ),
         )
     };
-    let terminal = match hc.run(&spec) {
+    let terminal = match s.ctx.hc.run(&spec) {
         Ok(term) => term.address,
         Err(e) => match e.downcast_ref::<RunStartedError>() {
             Some(started) => started.address.clone(),
@@ -1207,9 +1218,10 @@ fn status(s: &Served<'_>, task: &TaskId) -> Result<Value> {
 }
 
 /// Remove a closed task's records once its outbox is empty (or, closed
-/// without reading, discarded) and its agent no longer runs. The task is
-/// sealed first if it is not yet, and the seal stays as its tombstone, so
-/// nothing is ever prepared or launched for it again.
+/// without reading, discarded) and no terminal of the task runs here any
+/// more, bound or not: a revived or replaced agent still works in the
+/// person's pane. The task is sealed first if it is not yet, and the seal
+/// stays as its tombstone, so nothing is ever prepared or launched for it again.
 fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
     let _lock = s.lock(task)?;
     sealed_locked(s, task)?;
@@ -1219,11 +1231,8 @@ fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
             "the task still has unacknowledged reports",
         ));
     }
-    if let Some(b) = s.binding(task)? {
-        let p = s.prepared(task)?;
-        if s.observe(&p, &b)?.0 == Bound::Bound {
-            return Err(refuse("terminal_live", "the bound agent is still running"));
-        }
+    if s.task_terms(task)?.iter().any(Term::live) {
+        return Err(refuse("terminal_live", "a terminal of the task is still running"));
     }
     let dir = s.dir(task);
     no_links(&dir, SymlinkMessage::WithPath)?;
