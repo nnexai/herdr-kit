@@ -789,17 +789,24 @@ error names the two explicit recoveries: `kit-coord machines unenroll
 contacting it (refused while a task on it is open; host cleanup still
 pending is given up and the task's tab released: the pane is the person's),
 and `kit-coord remote unpair --origin <core id>` on
-the host deletes that origin's key there under the same rule as `unpair`.
+the host deletes that origin's key there under the same rule as `unpair`,
+also a key file whose content an interrupted write damaged (it must still
+be a regular file, never a link).
 Both are the person's commands. Unenrolment and placement never interleave:
 an unenrolment holds the machine's pairing lock throughout and checks for
 open tasks once under it, and a start holds it shared from its pin through
-`hello` to the journal reservation of its task. On the host every
-authenticated request but `unpair` holds the origin's pairing lock shared
-while it acts, and is refused (`remote_unauthenticated`) if the key was
-removed or replaced since its MAC was checked; `unpair` and `remote unpair`
-take it exclusively before checking for records, so they wait for such a
-request and then see what it recorded. A lock still busy after 10 s is
-`pairing_busy`.
+`hello` to the journal reservation of its task.
+
+**Pairing generations.** On a host a pairing is its installed key: a re-pair
+with byte-identical key material is the same pairing, any other key a new
+one. Every authenticated request, `unpair` included, acts under the
+origin's pairing lock (shared; exclusive for `unpair`) and only while the
+key its MAC was checked with is still installed; a key removed or replaced
+since is refused (`remote_unauthenticated`). `remote pair` and `remote
+unpair` take the lock exclusively before anything else. So an `unpair`
+waits for a request already acting and then sees what it recorded, and it
+never removes a key the person installed after the `unpair` was
+authenticated. A lock still busy after 10 s is `pairing_busy`.
 
 **Protocol 4.** Standard input carries one header line
 `{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`

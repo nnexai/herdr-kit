@@ -309,6 +309,17 @@ pub fn remove_key(path: &Path) -> Result<()> {
     fs::File::open(path.parent().context("key path has no directory")?)?.sync_all()?;
     Ok(())
 }
+/// Whether a key file is at `path`: a regular file, never a link. Its
+/// content is not read, so a key an interrupted write damaged stays removable.
+pub fn key_file_present(path: &Path) -> Result<bool> {
+    no_links(path, SymlinkMessage::WithPath)?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(insecure(path, "not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 /// `kit-coord machines keygen`: a new random pairing key in a new file only
 /// this user can read. The person moves it to the host and names it in
 /// `remote pair` there and `machines enroll` here; only its fingerprint is shown.

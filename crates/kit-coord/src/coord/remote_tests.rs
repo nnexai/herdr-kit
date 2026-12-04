@@ -2635,8 +2635,10 @@ fn unenroll_waits_for_a_start_that_passed_hello() {
     assert_eq!(task_of(&ctx, &task).state, TaskState::Closed);
 }
 
-/// t9 finding 1: the host's `unpair` waits for a request that already passed
-/// authentication, then sees what it recorded and keeps the key.
+/// t9 finding 1: the host's `unpair` and an authenticated `prepare` never
+/// interleave: either the unpair waits for the request and then sees what it
+/// recorded, or it wins and the request finds its key gone. Never is the key
+/// removed and the task's records written after it.
 #[test]
 fn an_unpair_waits_for_an_authenticated_mutation() {
     use fs2::FileExt;
@@ -2645,26 +2647,18 @@ fn an_unpair_waits_for_an_authenticated_mutation() {
     let ws = env.ws(&ctx);
     let task = TaskId::new(&ws, 1);
     let dir = CoordPaths::new(env.b.path()).dir;
-    let open = |path: &Path| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .unwrap()
-    };
     // The start's `prepare` waits for this inside `serve`, after authentication.
-    let task_lock = open(&dir.join("remote").join(ORIGIN).join(format!("{}.lock", task.as_str())));
+    let task_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("remote").join(ORIGIN).join(format!("{}.lock", task.as_str())))
+        .unwrap();
     FileExt::lock_exclusive(&task_lock).unwrap();
-    let pairing = dir.join("locks").join(format!("pairing-{ORIGIN}"));
     let args = env.args(&ws, "coord-default");
     let (started, unpaired) = std::thread::scope(|scope| {
         let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
-        wait_until("the authenticated prepare", || {
-            env.w().execs.iter().any(|v| v == "prepare")
-                && pairing.exists()
-                && FileExt::try_lock_exclusive(&open(&pairing)).is_err()
-        });
+        wait_until("the prepare", || env.w().execs.iter().any(|v| v == "prepare"));
         scope.spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(task_lock);
@@ -2672,11 +2666,60 @@ fn an_unpair_waits_for_an_authenticated_mutation() {
         let unpaired = host::unpair(&env.host(), ORIGIN);
         (starter.join().unwrap(), unpaired)
     });
-    let err = unpaired.unwrap_err();
-    assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
-    assert!(remote::host_key_path(&env.host().paths, ORIGIN).exists());
-    started.unwrap();
-    assert_eq!(task_of(&ctx, &task).state, TaskState::Running);
+    let slot = remote::host_key_path(&env.host().paths, ORIGIN);
+    match unpaired {
+        Err(err) => {
+            assert_eq!(code(&err), "remote_tasks_remain", "{err:#}");
+            assert!(slot.exists());
+            started.unwrap();
+            assert_eq!(task_of(&ctx, &task).state, TaskState::Running);
+        }
+        Ok(_) => {
+            assert!(!slot.exists());
+            assert!(started.is_err());
+            assert!(!env.host_dir(&task).join("prepared.json").exists());
+        }
+    }
+}
+
+/// t11 finding 1: a signed `unpair` acts only on the pairing it was
+/// authenticated with. A key the person removed and installed anew while the
+/// request waited stays, and the origin keeps the machine. A key file an
+/// interrupted write left damaged stays removable by the person.
+#[test]
+fn a_signed_unpair_never_removes_a_newer_pairing() {
+    let env = Env::new();
+    let (ctx, hctx) = (env.origin(), env.host());
+    let slot = remote::host_key_path(&hctx.paths, ORIGIN);
+    let nonces = hctx.paths.dir.join("remote").join(ORIGIN).join("nonces.json");
+    let seen = || {
+        std::fs::read(&nonces).map_or(0, |bytes| {
+            serde_json::from_slice::<BTreeMap<String, u64>>(&bytes).unwrap().len()
+        })
+    };
+    let before = seen();
+    let newer = Key::generate().unwrap();
+    let unenrolled = std::thread::scope(|scope| {
+        // The person's concurrent action on host B holds its pairing.
+        let action = hctx.paths.pairing_lock(ORIGIN, true).unwrap();
+        let unenroll =
+            scope.spawn(|| remote::unenroll(&env.origin(), &person().actor(), MACHINE, false));
+        wait_until("the authenticated unpair", || seen() > before);
+        remote::remove_key(&slot).unwrap();
+        remote::store_new_key(&slot, &newer).unwrap();
+        drop(action);
+        unenroll.join().unwrap()
+    });
+    let err = unenrolled.unwrap_err();
+    assert_eq!(code(&err), "remote_unauthenticated", "{err:#}");
+    assert_eq!(remote::load_key(&slot).unwrap().unwrap().fingerprint(), newer.fingerprint());
+    assert!(remote::Machines::load(&ctx.paths).unwrap().machines.contains_key(MACHINE));
+    assert!(remote::origin_key_path(&ctx.paths, MACHINE).exists());
+    // A key file truncated by an interrupted write is still removed.
+    std::fs::OpenOptions::new().write(true).open(&slot).unwrap().set_len(5).unwrap();
+    host::unpair(&hctx, ORIGIN).unwrap();
+    assert!(!slot.exists());
+    assert_eq!(code(&host::unpair(&hctx, ORIGIN).unwrap_err()), "remote_not_enrolled");
 }
 
 /// Finding 1: a close while the link is down, then cleanup on reconnect,

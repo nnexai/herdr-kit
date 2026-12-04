@@ -499,14 +499,11 @@ pub fn serve(ctx: &Ctx, terminal: Option<&str>, input: &[u8]) -> Answer {
         return unauthenticated();
     }
     let result = if header.v == PROTOCOL || header.verb == "hello" {
-        // `unpair` takes the pairing exclusively itself; every other verb acts
-        // under it shared, with the key it was authenticated with.
-        if header.verb == "unpair" {
-            dispatch(&served, &core, &header, body)
-        } else {
-            paired(ctx, &header.origin, &key)
-                .and_then(|_pairing| dispatch(&served, &core, &header, body))
-        }
+        // Every verb acts under the origin's pairing, exclusively for
+        // `unpair`, and only while the key it was authenticated with is
+        // still the installed one.
+        paired(ctx, &header.origin, &key, header.verb == "unpair")
+            .and_then(|_pairing| dispatch(&served, &core, &header, body))
     } else {
         Err(refuse(
             "remote_version_unsupported",
@@ -527,11 +524,11 @@ pub fn serve(ctx: &Ctx, terminal: Option<&str>, input: &[u8]) -> Answer {
     }
 }
 
-/// Hold an origin's pairing shared while one of its requests acts, so its
-/// key cannot be removed meanwhile; a key removed or replaced since the
-/// request was authenticated refuses it.
-fn paired(ctx: &Ctx, origin: &str, key: &remote::Key) -> Result<File> {
-    let pairing = ctx.paths.pairing_lock(origin, false)?;
+/// Hold an origin's pairing while one of its requests acts, exclusively for
+/// `unpair`, so its key cannot be removed or replaced meanwhile; a key
+/// removed or replaced since the request was authenticated refuses it.
+fn paired(ctx: &Ctx, origin: &str, key: &remote::Key, exclusive: bool) -> Result<File> {
+    let pairing = ctx.paths.pairing_lock(origin, exclusive)?;
     match remote::load_key(&remote::host_key_path(&ctx.paths, origin)) {
         Ok(Some(now)) if now.bytes() == key.bytes() => Ok(pairing),
         _ => Err(refuse(
@@ -582,7 +579,7 @@ fn dispatch(s: &Served<'_>, core: &CoreInfo, h: &Header, body: &[u8]) -> Result<
         "status" => status(s, &task()?),
         "seal" => seal(s, &task()?),
         "forget" => forget(s, &task()?, h.args.get("discard").is_some_and(|d| d == "1")),
-        "unpair" => forget_key(s.ctx, &s.id),
+        "unpair" => forget_key_locked(s.ctx, &s.id),
         _ => Err(refuse("invalid_request", "unknown verb")),
     }
 }
@@ -590,8 +587,12 @@ fn dispatch(s: &Served<'_>, core: &CoreInfo, h: &Header, body: &[u8]) -> Result<
 /// `remote pair`: the person, on this host, installs the pairing key of an
 /// origin listed in delegate.json from a file they brought here. An existing
 /// key is never replaced, and only the fingerprint is shown. No `serve` verb
-/// creates or replaces a key.
+/// creates or replaces a key. The pairing is held exclusively throughout.
 pub fn pair(ctx: &Ctx, origin: &str, key_file: &Path) -> Result<Value> {
+    if !remote::valid_component(origin) {
+        return Err(refuse("remote_not_enrolled", "invalid origin id"));
+    }
+    let _pairing = ctx.paths.pairing_lock(origin, true)?;
     Served::new(ctx, origin)?;
     let key = remote::read_pairing_file(key_file)?;
     ctx.paths.ensure()?;
@@ -602,26 +603,27 @@ pub fn pair(ctx: &Ctx, origin: &str, key_file: &Path) -> Result<Value> {
 /// `remote unpair`: the person, on this host, removes an origin's pairing
 /// key without the origin, for example when the origin's `machines
 /// unenroll` cannot reach it. Refused like the signed `unpair` while a task
-/// of the origin holds more than its seal tombstone.
+/// of the origin holds more than its seal tombstone. A key file whose
+/// content is damaged (an interrupted write) is removed like any other.
 pub fn unpair(ctx: &Ctx, origin: &str) -> Result<Value> {
     if !remote::valid_component(origin) {
         return Err(refuse("invalid_request", "invalid origin id"));
     }
-    if remote::load_key(&remote::host_key_path(&ctx.paths, origin))?.is_none() {
+    let _pairing = ctx.paths.pairing_lock(origin, true)?;
+    if !remote::key_file_present(&remote::host_key_path(&ctx.paths, origin))? {
         return Err(refuse(
             "remote_not_enrolled",
             format!("no pairing key of origin {origin} is installed"),
         ));
     }
-    forget_key(ctx, origin)
+    forget_key_locked(ctx, origin)
 }
 
 /// Forget an origin's key once no task directory of it holds more than its
 /// seal tombstone. Tombstones stay: task ids are never reused per origin, so
-/// a later pairing of the same origin still honours them. The pairing is
-/// held exclusively, so no authenticated request acts meanwhile.
-fn forget_key(ctx: &Ctx, origin: &str) -> Result<Value> {
-    let _pairing = ctx.paths.pairing_lock(origin, true)?;
+/// a later pairing of the same origin still honours them. The caller holds
+/// the pairing exclusively, so no authenticated request acts meanwhile.
+fn forget_key_locked(ctx: &Ctx, origin: &str) -> Result<Value> {
     if holds_records(&ctx.paths.dir.join("remote").join(origin))? {
         return Err(refuse(
             "remote_tasks_remain",
