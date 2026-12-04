@@ -797,7 +797,6 @@ except `blob` chunks of at most 4 MiB. Host state lives in
 | `prepare` | Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`, and a sealed task is never newly prepared (`task_sealed`). |
 | `launch` | Under the task lock: marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. A recorded launch is only returned again. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
 | `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
-| `kill` | Ends and removes only a `bound` or `finished` agent; `replaced` is `incarnation_mismatch`. |
 | `session` | The harness session id found in the task's session directory. |
 | `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. |
 | `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared (the seal stays as its tombstone). Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count) and, when the agent was launched, the launch record. |
@@ -808,9 +807,9 @@ A remote agent's *incarnation* is its local terminal, pid, terminal creation
 time, process start time and host boot id. Creation time and labels survive a
 host restart that revives the terminal; the start time and boot id do not.
 The origin journals the incarnation the host launched with `task.started` as
-the task's immutable binding; no loss or close clears it. Every send, kill,
-report ingestion and release requires an exact match; a mismatch retains the
-task with a finding and nothing is sent or ended.
+the task's immutable binding; no loss or close clears it. Every send and
+report ingestion requires an exact match; a mismatch retains the task with a
+finding and nothing is sent.
 
 **Placement.** `task start --rung 3 --space <machine>/<id>`, or rung 2 into a
 remote workstream space. Rung 2 reuses that Space only while it is the one
@@ -908,18 +907,18 @@ finishes after the close appends nothing. An unreachable host is refused
 decision is journaled, and the host's seal and removal are retried until it
 is reachable.
 
-**Release.** A remote tab is released only when its host is connected and
-pinned, the app shows this terminal in the recorded tab of the recorded
-Space (`tab_unknown` otherwise, also when the snapshot fails), and the Space
-holds another terminal in any tab (`last_occupant` otherwise). The host then
-kills and removes only the bound incarnation; the app drops its pane and a
-tab it emptied by itself. Remote release never closes a tab or a Space, and
-reconcile never renames a remote tab. A host that keeps records after release
-leaves `remote_cleanup` pending, which the watcher retries. The watcher's own
-rechecks never release remote tabs; a person's command does. Residual: if
-the person ends every other terminal in that Space between the check and the
-kill, the Space closes, as it would if the agent exited itself; Herdr has no
-conditional kill.
+**Release.** Release never ends a remote delegate's pane. Ending or parking
+the last pane of a Space makes Herdr close that Space, Herdr has no
+conditional layout operation, and the origin's core does not know the app's
+layout, so whether the pane is the last one cannot be checked at the action.
+All remote panes sit in the person's own Spaces, so the tab is retained with
+the failed check `remote_pane_unfenced` ("Herdr cannot fence Space
+occupancy; close this pane when done"), and workstream release reports it as
+retained. Release also leaves `remote_cleanup` pending: the watcher retries
+the host's `forget` until the agent no longer runs (it exited, or the person
+closed the pane), then records the cleanup and releases the tab. Remote
+release never closes a tab or a Space, and reconcile never renames a remote
+tab. The watcher's own rechecks never call a host for a remote tab.
 
 **Scope of v1.** Rung 3 into existing Spaces and rung 2 after it, with `omp`
 roles only; `task start --on <machine>` states the intended machine and must

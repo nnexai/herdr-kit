@@ -412,7 +412,6 @@ const PASSED_ON: &[&str] = &[
     "not_prepared",
     "not_bound",
     "terminal_mismatch",
-    "incarnation_mismatch",
     "outbox_not_empty",
     "terminal_live",
     "remote_tasks_remain",

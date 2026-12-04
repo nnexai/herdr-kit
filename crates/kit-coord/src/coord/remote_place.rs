@@ -939,7 +939,9 @@ pub fn task_close(
 }
 
 /// Remove a closed or released remote task's host records once its host is
-/// reachable; a sealed task closed without reading discards what is left.
+/// reachable and its agent no longer runs; a sealed task closed without
+/// reading discards what is left. Its tab is then released: what remains of
+/// the pane is the person's.
 pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
     let discard = t.remote_close.as_ref().is_some_and(|c| c.discard_unread);
     if discard {
@@ -951,17 +953,21 @@ pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64)
     }
     host.call("forget", &args, None)?;
     let j = Journal::with_context(paths, super::new_op()?, None)?;
-    j.lock()?.append(
-        &Actor::Watcher,
-        now(),
-        vec![(
-            Some(t.ws.clone()),
-            Some(t.id.clone()),
-            Kind::TaskRemoteCleanup {
-                pending: false,
-                summary: format!("{} removed its records of {}", host.machine, t.id.as_str()),
-            },
-        )],
-    )?;
+    let mut l = j.lock()?;
+    let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
+    let mut items = vec![entry(Kind::TaskRemoteCleanup {
+        pending: false,
+        summary: format!("{} removed its records of {}", host.machine, t.id.as_str()),
+    })];
+    if let Some(tab) = l.state().resources.iter().find(|r| {
+        r.task.as_ref() == Some(&t.id) && r.r.r#type == ResType::Tab && r.owned && !r.released
+    }) {
+        items.push(entry(Kind::ResReleased {
+            r#type: ResType::Tab,
+            name: tab.r.name.clone(),
+            note: Some(format!("agent ended on {}", host.machine)),
+        }));
+    }
+    l.append(&Actor::Watcher, now(), items)?;
     Ok(())
 }

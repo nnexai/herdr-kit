@@ -23,7 +23,7 @@ use super::ids::{TaskId, WsId};
 use super::kinds::{AttachmentMode, Kind, ResType};
 use super::paths::CoordPaths;
 use super::remote::{self, Header, Host, Key};
-use super::state::TaskState;
+use super::state::{TaskState, WsState};
 use super::watch::Core;
 use super::{Ctx, error, ingest, place, release};
 
@@ -1096,7 +1096,7 @@ fn close_drains_what_the_host_accepted_and_is_fenced() {
     assert_eq!(code(&err), "task_busy");
     assert_eq!(env.outbox_len(&task), 1);
     drop(lock);
-    // The agent is the Space's last occupant, so release keeps it running.
+    // Even as the Space's last occupant, release keeps the agent running.
     env.w().spaces[0].tabs.remove(0);
     let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
     assert_eq!(out["remote_final_seq"], 1);
@@ -1290,7 +1290,7 @@ fn a_close_during_an_unrecorded_launch_owns_and_drains_the_agent() {
     assert_eq!(t.state, TaskState::Closed);
     assert_eq!(t.remote_seq, 1);
     assert_eq!(t.remote_binding.as_ref().unwrap().incarnation.terminal, "t1");
-    // Owned once, and kept by the release checks: its session is not recorded.
+    // Owned once, and kept: release never ends a remote pane.
     let tabs: Vec<_> = state
         .resources
         .iter()
@@ -1523,68 +1523,80 @@ fn an_unreadable_host_is_unknown_and_a_stalled_one_never_blocks_the_loop() {
     core.settle_remote(&ctx, &j);
 }
 
-/// Fault 9: release never closes a tab or Space and keeps the person's Space
-/// occupied.
+/// Release never ends a remote pane: Herdr closes a Space whose last pane
+/// ends and has no conditional operation. An idle delegate with its result
+/// recorded is retained, sole occupant or not, and nothing is killed or
+/// removed; once its agent ends, the watcher removes the host's records and
+/// releases the tab, and the workstream is cleaned.
 #[test]
-fn release_keeps_the_persons_space_and_never_closes_tabs() {
-    let env = Env::new();
-    let ctx = env.origin();
-    let (ws, task) = env.started(&ctx);
-    env.report(done("finished"));
-    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
-    let j = ctx.journal().unwrap();
-    let failed = |checks: &[super::kinds::Check], name: &str| {
-        checks.iter().any(|c| c.name == name && !c.ok)
-    };
-    // Our terminal now sits in another tab than the recorded one.
-    {
-        let mut w = env.w();
-        w.spaces[0].tabs[1].id = format!("{MACHINE}/tab-moved");
+fn release_retains_remote_panes_and_cleans_up_once_the_agent_ends() {
+    for sole in [false, true] {
+        let env = Env::new();
+        let ctx = env.origin();
+        let (ws, task) = env.started(&ctx);
+        env.report(done("finished"));
+        ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+        if sole {
+            env.w().spaces[0].tabs.remove(0);
+        }
+        let unfenced = |checks: &[super::kinds::Check]| {
+            checks.iter().any(|c| c.name == "remote_pane_unfenced" && !c.ok)
+        };
+        let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+        let checks: Vec<super::kinds::Check> =
+            serde_json::from_value(out["checks"].clone()).unwrap();
+        assert!(unfenced(&checks), "{checks:?}");
+        let j = ctx.journal().unwrap();
+        j.lock()
+            .unwrap()
+            .append(
+                &person().actor(),
+                NOW,
+                vec![(
+                    Some(ws.clone()),
+                    None,
+                    Kind::WsClosed {
+                        summary: "done".into(),
+                        outcome: None,
+                    },
+                )],
+            )
+            .unwrap();
+        let outcome =
+            release::release_ws(&ctx, &j, &person().actor(), &ws, release::Mode::Command).unwrap();
+        let retained = outcome.retained.unwrap();
+        assert_eq!(retained.reason_code, "remote_pane_unfenced");
+        assert!(unfenced(&retained.checks));
+        // The agent still runs, so its host keeps the records.
+        let mut core = Core::new("development".into(), 0);
+        env.watch(&ctx, &mut core);
+        assert!(env.host_dir(&task).exists());
+        assert!(task_of(&ctx, &task).remote_cleanup.is_some());
+        // The person ends the pane.
+        env.finish("t1");
+        env.watch(&ctx, &mut core);
+        assert!(!env.host_dir(&task).exists());
+        assert!(task_of(&ctx, &task).remote_cleanup.is_none());
+        env.watch(&ctx, &mut core);
+        let state = j.read_state().unwrap();
+        assert!(
+            state
+                .resources
+                .iter()
+                .filter(|r| r.r.r#type == ResType::Tab)
+                .all(|r| r.released)
+        );
+        assert_eq!(state.workstreams[&ws].state, WsState::Cleaned);
+        let w = env.w();
+        let calls = &w.host_calls;
+        assert!(calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")), "{calls:?}");
+        assert!(w.terms.contains_key("t0") && w.terms.contains_key("t1"));
+        assert!(
+            w.app_calls
+                .iter()
+                .all(|c| !c.starts_with("tab.close") && !c.starts_with("space.close"))
+        );
     }
-    let checks = release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap();
-    assert!(failed(&checks, "tab_visible"), "{checks:?}");
-    env.w().spaces[0].tabs[1].id = format!("{MACHINE}/tab-t1");
-    // The app snapshot fails.
-    env.w().app_down = true;
-    let checks = release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap();
-    assert!(failed(&checks, "tab_visible"), "{checks:?}");
-    env.w().app_down = false;
-    // Ours is the Space's last terminal.
-    let person_tab = env.w().spaces[0].tabs.remove(0);
-    let checks = release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap();
-    assert!(failed(&checks, "not_last_occupant"), "{checks:?}");
-    j.lock()
-        .unwrap()
-        .append(
-            &person().actor(),
-            NOW,
-            vec![(
-                Some(ws.clone()),
-                None,
-                Kind::WsClosed {
-                    summary: "done".into(),
-                    outcome: None,
-                },
-            )],
-        )
-        .unwrap();
-    let outcome =
-        release::release_ws(&ctx, &j, &person().actor(), &ws, release::Mode::Command).unwrap();
-    assert_eq!(outcome.retained.unwrap().reason_code, "last_occupant");
-    assert!(env.w().host_calls.iter().all(|c| !c.starts_with("kill")));
-    // Another terminal in the Space: the host ends exactly ours.
-    env.w().spaces[0].tabs.insert(0, person_tab);
-    let outcome =
-        release::release_ws(&ctx, &j, &person().actor(), &ws, release::Mode::Command).unwrap();
-    assert!(outcome.retained.is_none(), "{:?}", outcome.retained);
-    let w = env.w();
-    let kills: Vec<_> = w.host_calls.iter().filter(|c| c.starts_with("kill")).collect();
-    assert_eq!(kills, ["kill t1"]);
-    assert!(w.host_calls.iter().any(|c| c == "rm t1"));
-    assert!(w.terms.contains_key("t0"));
-    assert!(w.app_calls.iter().all(|c| !c.starts_with("tab.close") && !c.starts_with("space.close")));
-    // The app dropped our emptied tab; the person's tab and Space remain.
-    assert_eq!(w.spaces[0].tabs.len(), 1);
 }
 
 /// Fault 10: no nudge while the outbox is ahead of the journal, and a later
@@ -2247,7 +2259,7 @@ fn every_mutation_needs_the_pinned_host_connected() {
         assert_eq!(code(&err), expected);
         let j = ctx.journal().unwrap();
         let checks = release::release_task_tab(&ctx, &j, &person().actor(), &task).unwrap();
-        assert!(checks.iter().any(|c| c.name == "host_pinned" && !c.ok));
+        assert!(checks.iter().any(|c| c.name == "remote_pane_unfenced" && !c.ok));
         let w = env.w();
         assert!(w.execs.is_empty(), "{:?}", w.execs);
         assert!(w.sends.is_empty());

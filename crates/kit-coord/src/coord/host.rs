@@ -49,8 +49,8 @@ const MAX_OUTBOX_BYTES: u64 = 50 * 1024 * 1024;
 const NONCE_TTL_MS: u64 = 2 * MAX_SKEW_MS;
 /// The verbs `serve` knows.
 const VERBS: &[&str] = &[
-    "hello", "prepare", "launch", "verify", "kill", "session", "drain", "blob", "ack", "seal",
-    "forget", "unpair",
+    "hello", "prepare", "launch", "verify", "session", "drain", "blob", "ack", "seal", "forget",
+    "unpair",
 ];
 
 fn refuse(code: &'static str, message: impl Into<String>) -> anyhow::Error {
@@ -533,7 +533,6 @@ fn dispatch(s: &Served<'_>, core: &CoreInfo, h: &Header, body: &[u8]) -> Result<
         ),
         "launch" => launch_task(s, &task()?),
         "verify" => verify(s, &task()?),
-        "kill" => kill(s, &task()?),
         "session" => session(s, &task()?, num("wait_ms").unwrap_or(0)),
         "drain" => drain(s, &task()?, num("after")?),
         "blob" => blob(
@@ -991,38 +990,6 @@ fn verify(s: &Served<'_>, task: &TaskId) -> Result<Value> {
     let (p, b) = bound(s, task)?;
     let (state, now, term) = s.observe(&p, &b)?;
     Ok(json!({ "state": state.name(), "incarnation_now": now, "term": term }))
-}
-
-fn kill(s: &Served<'_>, task: &TaskId) -> Result<Value> {
-    let _lock = s.lock(task)?;
-    let (p, b) = bound(s, task)?;
-    let hc = &s.ctx.hc;
-    match s.observe(&p, &b)?.0 {
-        Bound::Missing => return Ok(json!({ "gone": true })),
-        Bound::Replaced => {
-            return Err(refuse(
-                "incarnation_mismatch",
-                format!("terminal {} is no longer the bound agent", b.terminal),
-            ));
-        }
-        Bound::Bound => {
-            hc.kill(&b.terminal)?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                match hc.get(&b.terminal)? {
-                    None => return Ok(json!({ "gone": true, "killed": true })),
-                    Some(t) if !t.live() => break,
-                    Some(_) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(200))
-                    }
-                    Some(_) => anyhow::bail!("terminal {} did not finish", b.terminal),
-                }
-            }
-        }
-        Bound::Finished => {}
-    }
-    hc.rm(&b.terminal)?;
-    Ok(json!({ "gone": true, "removed": true }))
 }
 
 fn session(s: &Served<'_>, task: &TaskId, wait_ms: u64) -> Result<Value> {

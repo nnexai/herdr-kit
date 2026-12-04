@@ -327,10 +327,6 @@ fn reason_name(name: &str) -> &str {
         "nothing_running" => "program_running",
         "tabs_released" => "tabs_open",
         "no_terminal_inside" => "terminal_in_worktree",
-        "host_pinned" => "remote_unreachable",
-        "not_last_occupant" => "last_occupant",
-        "bound_incarnation" => "incarnation_mismatch",
-        "tab_visible" => "tab_unknown",
         _ => name,
     }
 }
@@ -460,122 +456,51 @@ fn tab_gone(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<bool> {
         Some(Err(_)) => Ok(false),
     }
 }
-/// The release checks of a tab. A remote tab also needs its pinned host, its
-/// terminal in the recorded tab of the recorded Space, and another terminal
-/// in that Space, so ending ours never empties the person's Space.
+/// Why release never ends a remote delegate's pane.
+const UNFENCED: &str = "Herdr cannot fence Space occupancy; close this pane when done";
+/// The release checks of a tab. A remote delegate's pane is never ended:
+/// ending or parking a Space's last pane makes Herdr close that Space, and
+/// nothing can check its occupancy at the action, so the pane stays with the
+/// person, who closes it.
 fn tab_checks(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec<Check>> {
-    let Some(host) = tab_host(ctx, state, rec) else {
-        return check_tab(ctx, state, rec);
-    };
-    let host = match host {
-        Ok(host) => host,
-        Err(e) => return Ok(vec![check("host_pinned", false, Some(format!("{e:#}")))]),
-    };
-    let mut checks = check_tab(ctx, state, rec)?;
-    checks.push(check("host_pinned", true, None));
-    // The app names remote terminals by machine; a failed snapshot shows nothing.
-    let shown = format!("{}/{}", host.machine, remote::local_of(&rec.r.name));
-    let space = ctx
-        .app
-        .ls()
-        .ok()
-        .and_then(|app| app.space(rec.r.space.as_deref().unwrap_or_default()).cloned());
-    let recorded = rec.r.tab.as_deref().or_else(|| {
-        rec.task
-            .as_ref()
-            .and_then(|id| state.tasks.get(id))
-            .and_then(|t| t.tab.as_deref())
-    });
-    let visible = space.as_ref().is_some_and(|s| {
-        s.tabs.iter().any(|t| {
-            Some(t.id.as_str()) == recorded && t.terminals.iter().any(|p| p.terminal == shown)
+    if remote::qualifier_of(&rec.r.name).is_some() {
+        return Ok(vec![check("remote_pane_unfenced", false, Some(UNFENCED.into()))]);
+    }
+    check_tab(ctx, state, rec)
+}
+/// Have the host remove a remote task's records once its agent no longer
+/// runs; the watcher retries until then and releases the tab.
+fn await_cleanup(lock: &mut Locked<'_>, actor: &Actor, now: u64, rec: &ResourceRec) -> Result<()> {
+    let Some(summary) = rec
+        .task
+        .as_ref()
+        .and_then(|id| lock.state().tasks.get(id))
+        .filter(|t| t.remote_cleanup.is_none())
+        .and_then(|t| {
+            t.host.as_ref().map(|h| {
+                format!(
+                    "{} removes its records of {} once the agent no longer runs",
+                    h.machine,
+                    t.id.as_str()
+                )
+            })
         })
-    });
-    checks.push(check("tab_visible", visible, None));
-    let others = space.as_ref().is_some_and(|s| {
-        s.tabs
-            .iter()
-            .flat_map(|t| &t.terminals)
-            .any(|p| p.terminal != shown)
-    });
-    checks.push(check("not_last_occupant", visible && others, None));
-    Ok(checks)
-}
-/// How ending a tab went: released with a note, or retained by a failed check.
-struct Ended {
-    note: Option<String>,
-    retained: Option<Check>,
-    cleanup: Option<String>,
-}
-/// End a tab whose checks passed. A remote one is ended by its host, which
-/// kills and removes only the bound incarnation; the app then drops its pane
-/// and an emptied tab by itself, so no tab or Space is ever closed here.
-fn end_any_tab(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Ended> {
-    let Some(host) = tab_host(ctx, state, rec) else {
-        end_tab(ctx, rec)?;
-        return Ok(Ended {
-            note: None,
-            retained: None,
-            cleanup: None,
-        });
+    else {
+        return Ok(());
     };
-    let host = host?;
-    let task = rec.task.as_ref().context("remote tab has no task")?;
-    if let Err(e) = host.call("kill", &remote::task_arg(task.as_str()), None) {
-        if remote::refusal(&e) == Some("incarnation_mismatch") {
-            return Ok(Ended {
-                note: None,
-                retained: Some(check("bound_incarnation", false, Some(format!("{e:#}")))),
-                cleanup: None,
-            });
-        }
-        return Err(e);
-    }
-    let cleanup = host
-        .call("forget", &remote::task_arg(task.as_str()), None)
-        .err()
-        .map(|e| {
-            format!(
-                "{} still holds records of {}: {e:#}",
-                host.machine,
-                task.as_str()
-            )
-        });
-    Ok(Ended {
-        note: Some(format!("ended on {} ({})", host.machine, host.core_id)),
-        retained: None,
-        cleanup,
-    })
-}
-/// Journal how ending a tab went; returns the failed check when retained.
-fn record_end(
-    lock: &mut Locked<'_>,
-    actor: &Actor,
-    now: u64,
-    rec: &ResourceRec,
-    ended: Ended,
-) -> Result<Option<Check>> {
-    if let Some(failed) = ended.retained {
-        record_checks(lock, actor, now, rec, std::slice::from_ref(&failed), Mode::Command)?;
-        return Ok(Some(failed));
-    }
-    released(lock, actor, now, rec, ended.note.as_deref())?;
-    if let Some(summary) = ended.cleanup {
-        // The host's records stay until a later pass removes them.
-        lock.append(
-            actor,
-            now,
-            vec![(
-                rec.ws.clone(),
-                rec.task.clone(),
-                Kind::TaskRemoteCleanup {
-                    pending: true,
-                    summary,
-                },
-            )],
-        )?;
-    }
-    Ok(None)
+    lock.append(
+        actor,
+        now,
+        vec![(
+            rec.ws.clone(),
+            rec.task.clone(),
+            Kind::TaskRemoteCleanup {
+                pending: true,
+                summary,
+            },
+        )],
+    )?;
+    Ok(())
 }
 pub fn release_task_tab(
     ctx: &Ctx,
@@ -591,18 +516,17 @@ pub fn release_task_tab(
         return Ok(Vec::new());
     };
     let _terminal_guard = ctx.terminal_lock(&rec.r.name)?;
+    await_cleanup(&mut lock, actor, ctx.now(), rec)?;
     if tab_gone(ctx, &state, rec)? {
         released(&mut lock, actor, ctx.now(), rec, Some("gone"))?;
         return Ok(Vec::new());
     }
-    let mut checks = tab_checks(ctx, &state, rec)?;
+    let checks = tab_checks(ctx, &state, rec)?;
     record_checks(&mut lock, actor, ctx.now(), rec, &checks, Mode::Command)?;
     if checks.iter().all(|c| c.ok) {
         drop(lock);
-        let ended = end_any_tab(ctx, &state, rec)?;
-        if let Some(failed) = record_end(&mut j.lock()?, actor, ctx.now(), rec, ended)? {
-            checks.push(failed);
-        }
+        end_tab(ctx, rec)?;
+        released(&mut j.lock()?, actor, ctx.now(), rec, None)?;
     }
     Ok(checks)
 }
@@ -711,6 +635,9 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
                 }
                 continue;
             }
+            if typ == ResType::Tab {
+                await_cleanup(&mut lock, actor, ctx.now(), &rec)?;
+            }
             // A worktree stays until its owned space is released, and a branch
             // until its worktree is.
             let holder = match typ {
@@ -745,17 +672,8 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             match typ {
                 ResType::Tab => {
                     drop(lock);
-                    let ended = end_any_tab(ctx, &state, &rec);
+                    end_tab(ctx, &rec)?;
                     lock = j.lock()?;
-                    if let Some(failed) = record_end(&mut lock, actor, ctx.now(), &rec, ended?)? {
-                        changed = true;
-                        if result.retained.is_none() {
-                            result.retained = Some(retained(vec![failed], ctx.now()));
-                        }
-                        continue;
-                    }
-                    result.released.push(rec.r.clone());
-                    continue;
                 }
                 ResType::Space => {
                     if let Err(e) = ctx
