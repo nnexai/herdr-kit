@@ -2763,3 +2763,39 @@ fn a_lost_unenroll_reply_is_recovered_explicitly() {
     assert_eq!(code(&host::unpair(&hctx, ORIGIN).unwrap_err()), "remote_not_enrolled");
 }
 
+/// Finding 6: a blob replaced by a symlink is never read through and is
+/// unavailable like a missing one: the report is kept, later reports
+/// arrive and close completes.
+#[test]
+fn a_blob_replaced_by_a_symlink_is_unavailable() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    let result = env.repo.join("result.md");
+    std::fs::write(&result, "Long result").unwrap();
+    env.report(Filing::Report {
+        outcome: cli::ReportKind::Question,
+        summary: "which API?",
+        result: Some(&result),
+        attach: &[],
+        attach_ref: &[],
+    });
+    env.report(question("red or blue?"));
+    let blob = env.host_dir(&task).join("outbox/1/result");
+    std::fs::remove_file(&blob).unwrap();
+    std::os::unix::fs::symlink(&result, &blob).unwrap();
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    let reports = kinds_of(&ctx, "task.reported");
+    let summaries: Vec<_> = reports.iter().map(|r| r.data["summary"].clone()).collect();
+    assert_eq!(summaries, ["which API?", "red or blue?"]);
+    assert!(reports[0].data["result"].is_null());
+    let findings = kinds_of(&ctx, "reconcile.finding");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].data["code"], "remote_result_rejected");
+    let summary = findings[0].data["summary"].as_str().unwrap();
+    assert!(summary.contains("is not a safe regular file"), "{summary}");
+    assert_eq!(env.outbox_len(&task), 0);
+    let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    assert_eq!(out["remote_final_seq"], 2);
+}
+

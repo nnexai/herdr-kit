@@ -1102,21 +1102,19 @@ fn blob(
         return Err(refuse("invalid_request", "invalid blob item or length"));
     }
     let path = s.outbox(task).join(seq.to_string()).join(item);
-    no_links(&path, SymlinkMessage::WithPath)?;
-    // Gone for good, unlike a transport failure: the origin keeps the report without it.
+    // Gone for good, unlike a transport failure: the origin keeps the report
+    // without it. A link is never read through, so it is unavailable too.
     let unavailable =
         |why: &str| refuse("blob_unavailable", format!("blob {item} of entry {seq} {why}"));
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(unavailable("is missing"));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if !meta.is_file() {
-        return Err(unavailable("is not a regular file"));
+    if no_links(&path, SymlinkMessage::WithPath).is_err() {
+        return Err(unavailable("is not a safe regular file"));
     }
-    let mut file = File::open(&path)?;
+    let (mut file, meta) =
+        artifacts::open_regular(&path, "blob").map_err(|e| match error::exit_of(&e).0 {
+            "attachment_not_found" => unavailable("is missing"),
+            "unsafe_attachment_path" => unavailable("is not a safe regular file"),
+            _ => e,
+        })?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
     let sha256 = remote::hex(&hasher.finalize());
