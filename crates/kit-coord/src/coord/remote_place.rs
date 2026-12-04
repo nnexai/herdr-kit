@@ -667,6 +667,8 @@ pub fn session(
 /// A follow-up to a remote task's running agent. It is recorded as pending,
 /// the host confirms the original agent, and only a delivered message is
 /// recorded as sent; a failed or unconfirmed one leaves any question open.
+/// It answers only what `state` had recorded: a question that arrives later,
+/// even while it is delivered, stays open.
 pub fn task_send(
     ctx: &Ctx,
     c: &Caller,
@@ -727,6 +729,7 @@ pub fn task_send(
             vec![entry(Kind::TaskSendPending {
                 message: path.clone(),
                 terminal: address.clone(),
+                answers_upto: Some(state.last_seq),
             })],
         )?;
     }
@@ -760,6 +763,7 @@ pub fn task_send(
                     via: SendVia::Send,
                     terminal: address,
                     started: sent.started,
+                    answers_upto: Some(state.last_seq),
                 })],
             )?;
             Ok(json!({

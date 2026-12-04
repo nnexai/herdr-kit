@@ -207,6 +207,7 @@ fn blocked_item_closes_on_clear_answer_send_close_or_later_report() {
             via: SendVia::Send,
             terminal: "t31".into(),
             started: None,
+            answers_upto: None,
         },
         Kind::TaskClosed {
             reason: "resolved".into(),
@@ -307,6 +308,54 @@ fn board_exposes_every_open_linked_question_after_one_is_answered() {
     let board = views::board(&s, None, START + 1, false);
     assert_eq!(board["open_questions"].as_array().unwrap().len(), 1);
     assert_eq!(board["open_questions"][0]["qid"], "q2");
+}
+
+/// A send answers only what was recorded when the sender looked: a question
+/// filed after that stays open, even when nothing was open before.
+#[test]
+fn a_send_leaves_a_question_recorded_after_the_sender_looked_open() {
+    let (_dir, j, id, _) = fixture();
+    let sent = |upto| Kind::TaskSent {
+        message: "/tmp/follow-up".into(),
+        via: SendVia::Send,
+        terminal: "t31".into(),
+        started: None,
+        answers_upto: Some(upto),
+    };
+    let looked = j.read_state().unwrap().last_seq;
+    task_event(
+        &j,
+        &id,
+        START,
+        Kind::TaskReported {
+            outcome: Outcome::Question,
+            summary: "Which branch?".into(),
+            result: None,
+            attachments: vec![],
+            remote: None,
+        },
+    );
+    task_event(
+        &j,
+        &id,
+        START,
+        Kind::QuestionAsked {
+            qid: "q1".into(),
+            text: "Which branch?".into(),
+            options: None,
+        },
+    );
+    task_event(&j, &id, START + 1, sent(looked));
+    let s = j.read_state().unwrap();
+    assert!(s.anomalies.is_empty(), "{:?}", s.anomalies);
+    assert_eq!(s.tasks[&id].blocked.as_ref().unwrap().text, "Which branch?");
+    assert!(s.questions["q1"].answered.is_none());
+    assert_eq!(views::attention(&s, None).len(), 1);
+    task_event(&j, &id, START + 2, sent(s.last_seq));
+    let s = j.read_state().unwrap();
+    assert!(s.tasks[&id].blocked.is_none());
+    assert!(s.questions["q1"].answered.is_some());
+    assert!(views::attention(&s, None).is_empty());
 }
 
 #[test]

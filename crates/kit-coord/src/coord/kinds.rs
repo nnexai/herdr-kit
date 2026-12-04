@@ -404,6 +404,10 @@ pub enum Kind {
         terminal: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started: Option<bool>,
+        /// The last journal entry the sender had seen. A question or blocked
+        /// report recorded after it stays open; absent, every open one closes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers_upto: Option<u64>,
     },
     #[serde(rename = "task.reported")]
     TaskReported {
@@ -487,7 +491,13 @@ pub enum Kind {
     TaskRemoteCleanup { pending: bool, summary: String },
     /// A follow-up to a remote agent is about to be delivered.
     #[serde(rename = "task.send_pending")]
-    TaskSendPending { message: PathBuf, terminal: String },
+    TaskSendPending {
+        message: PathBuf,
+        terminal: String,
+        /// As in `task.sent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers_upto: Option<u64>,
+    },
     /// A follow-up was certainly not delivered.
     #[serde(rename = "task.send_failed")]
     TaskSendFailed { reason: String },

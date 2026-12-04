@@ -9,7 +9,7 @@ use super::kinds::{
     Rejected, RemoteClose, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
 };
 
-pub const FOLD_VERSION: u32 = 12;
+pub const FOLD_VERSION: u32 = 13;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -233,6 +233,8 @@ pub struct AttachmentRec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockedEpisode {
     pub seq: u64,
+    /// The entry that last said what the person is asked.
+    pub revision: u64,
     pub since_ms: u64,
     pub text: String,
     pub outcome: Outcome,

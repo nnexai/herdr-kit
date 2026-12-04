@@ -1262,6 +1262,7 @@ mod tests {
                         via: super::super::kinds::SendVia::Send,
                         terminal: "t1".into(),
                         started: None,
+                        answers_upto: None,
                     },
                 )],
                 (),

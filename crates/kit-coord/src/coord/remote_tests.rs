@@ -1338,6 +1338,89 @@ fn a_send_that_may_not_have_arrived_leaves_the_question_open() {
     assert_eq!(env.w().sends[0].0, address("t1"));
 }
 
+/// Finding 6: a question the agent files while the answer to an earlier one
+/// is delivered stays open with the person's question about it; the answer
+/// closes only the earlier one. With nothing newer, an answer closes all.
+#[test]
+fn a_confirmed_answer_closes_only_the_question_it_answered() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (ws, task) = env.started(&ctx);
+    let drain = || ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    let ask = |qid: &str| {
+        let asked = Kind::QuestionAsked {
+            qid: qid.into(),
+            text: qid.into(),
+            options: None,
+        };
+        let j = ctx.journal().unwrap();
+        j.lock()
+            .unwrap()
+            .append(
+                &super::kinds::Actor::Coordinator,
+                NOW,
+                vec![(Some(ws.clone()), Some(task.clone()), asked)],
+            )
+            .unwrap();
+    };
+    env.report(question("red or blue?"));
+    drain();
+    ask("q1");
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "verify",
+        served: true,
+        gate: gate.clone(),
+    });
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| place::task_send(&env.origin(), &person(), &task, "blue"));
+        wait_until("the pending send", || {
+            !kinds_of(&ctx, "task.send_pending").is_empty()
+        });
+        env.report(question("light or dark?"));
+        drain();
+        ask("q2");
+        release(&gate);
+        sender.join().unwrap().unwrap();
+    });
+    let pending = &kinds_of(&ctx, "task.send_pending")[0];
+    let sent = &kinds_of(&ctx, "task.sent")[0];
+    let newer = kinds_of(&ctx, "task.reported")[1].seq;
+    assert_eq!(pending.data["answers_upto"], sent.data["answers_upto"]);
+    assert!(sent.data["answers_upto"].as_u64().unwrap() < pending.seq);
+    assert!(pending.seq < newer && newer < sent.seq);
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.anomalies.is_empty(), "{:?}", state.anomalies);
+    let t = &state.tasks[&task];
+    assert_eq!(t.state, TaskState::Reported);
+    assert_eq!(t.blocked.as_ref().unwrap().text, "light or dark?");
+    assert!(state.questions["q1"].answered.is_some(), "the answered one closes");
+    assert!(state.questions["q2"].answered.is_none());
+    let items = super::views::attention(&state, None);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        (items[0].kind.as_str(), items[0].text.as_str()),
+        ("task_question", "light or dark?")
+    );
+    assert_eq!(items[0].qid.as_deref(), Some("q2"));
+    let board = super::views::board(&state, None, NOW, false);
+    assert_eq!(board["open_questions"].as_array().unwrap().len(), 1);
+    assert_eq!(board["open_questions"][0]["qid"], "q2");
+    assert_eq!(board["workstreams"][0]["tasks"][0]["needs_you"], true);
+    // Nothing newer: the answer closes the question as before.
+    place::task_send(&ctx, &person(), &task, "dark").unwrap();
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    let t = &state.tasks[&task];
+    assert_eq!(t.state, TaskState::Running);
+    assert!(t.blocked.is_none());
+    assert!(state.questions["q2"].answered.is_some());
+    assert!(super::views::attention(&state, None).is_empty());
+    assert_eq!(
+        super::views::board(&state, None, NOW, false)["open_questions"],
+        json!([])
+    );
+}
+
 /// Fault 7: a start interrupted after the host launched is finished from
 /// the recorded placement, whatever the workstream folder says now.
 #[test]

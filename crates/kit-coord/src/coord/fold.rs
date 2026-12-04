@@ -26,11 +26,13 @@ fn counter(value: &str, counter: &mut u64) {
 
 fn block(t: &mut Task, e: &Entry, text: String, outcome: super::kinds::Outcome) {
     if let Some(item) = &mut t.blocked {
+        item.revision = e.seq;
         item.text = text;
         item.outcome = outcome;
     } else {
         t.blocked = Some(BlockedEpisode {
             seq: e.seq,
+            revision: e.seq,
             since_ms: e.ts_ms,
             text,
             outcome,
@@ -74,17 +76,22 @@ pub fn apply(s: &mut State, e: &Entry) {
         .map(|item| item.seq);
     project(s, e, kind);
     if let Some((id, episode_seq)) = e.task.as_ref().zip(prior_episode) {
-        close_episode_questions(s, e, id, episode_seq);
+        if s.tasks.get(id).is_some_and(|t| t.blocked.is_none()) {
+            answer_questions(s, e, id, episode_seq..=u64::MAX);
+        }
     }
 }
-/// Answers the open questions about a task's blocked episode once an entry has
-/// ended the episode, so the person is not left with a question nobody waits on.
-fn close_episode_questions(s: &mut State, e: &Entry, id: &super::ids::TaskId, episode_seq: u64) {
-    if !s.tasks.get(id).is_some_and(|t| t.blocked.is_none()) {
-        return;
-    }
+/// Answers a task's open person questions asked within `asked`, once what
+/// they were about is resolved, so the person is not left with a question
+/// nobody waits on.
+fn answer_questions(
+    s: &mut State,
+    e: &Entry,
+    id: &super::ids::TaskId,
+    asked: std::ops::RangeInclusive<u64>,
+) {
     for q in s.questions.values_mut().filter(|q| {
-        q.task.as_ref() == Some(id) && q.asked_seq >= episode_seq && q.answered.is_none()
+        q.task.as_ref() == Some(id) && asked.contains(&q.asked_seq) && q.answered.is_none()
     }) {
         q.answered = Some(Answer {
             text: "Resolved by delegate state change.".into(),
@@ -383,7 +390,11 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 }
             }
         }
-        Kind::TaskSent { terminal, .. } => {
+        Kind::TaskSent {
+            terminal,
+            answers_upto,
+            ..
+        } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
                 return;
@@ -395,15 +406,26 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 anomaly(s, e, "invalid task send");
                 return;
             }
+            t.last_activity_seq = e.seq;
+            t.terminal = Some(terminal);
+            t.send_pending = None;
+            // A question recorded after the sender looked stays open with
+            // the questions asked about it; only the earlier ones are answered.
+            let newer = t
+                .blocked
+                .as_ref()
+                .filter(|item| answers_upto.is_some_and(|upto| item.revision > upto))
+                .map(|item| item.seq);
+            if let (Some(episode), Some(upto), Some(id)) = (newer, answers_upto, &e.task) {
+                answer_questions(s, e, id, episode..=upto);
+                return;
+            }
             t.state = TaskState::Running;
             t.state_since_ms = e.ts_ms;
             t.report = None;
             t.blocked = None;
             t.stalled = None;
             t.stalled_ms = None;
-            t.last_activity_seq = e.seq;
-            t.terminal = Some(terminal);
-            t.send_pending = None;
         }
         Kind::TaskReported {
             outcome,

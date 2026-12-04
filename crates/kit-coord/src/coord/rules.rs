@@ -748,12 +748,14 @@ mod tests {
             via: SendVia::Send,
             terminal: "t1".into(),
             started: Some(true),
+            answers_upto: None,
         });
         append(Kind::TaskSent {
             message: "/tmp/second".into(),
             via: SendVia::Send,
             terminal: "t1".into(),
             started: Some(true),
+            answers_upto: None,
         });
         append(Kind::NudgeSent {
             target: NudgeTarget::Task,

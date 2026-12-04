@@ -888,6 +888,7 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
     l.append(&c.actor(), ctx.now(), items)?;
 
     if let (Some(term), Some(p)) = (live_previous, &previous) {
+        let answers_upto = Some(l.state().last_seq);
         l.append(
             &c.actor(),
             ctx.now(),
@@ -910,6 +911,7 @@ pub fn task_start(ctx: &Ctx, c: &Caller, a: &cli::TaskStart) -> Result<Value> {
                     via: SendVia::Send,
                     terminal: term.address.clone(),
                     started: None,
+                    answers_upto,
                 }),
             ],
         )?;
@@ -1066,7 +1068,7 @@ pub fn task_send(ctx: &Ctx, c: &Caller, task: &TaskId, text: &str) -> Result<Val
     match live_terminal(ctx, t)? {
         Some(term) => {
             live_destination(&state, &term, t, space)?;
-            send_to_terminal(ctx, c, &j, t, &term, &path, &message)
+            send_to_terminal(ctx, c, &j, t, &term, &path, &message, state.last_seq)
         }
         None => resume_with_message(ctx, c, &j, &state, t, path, message),
     }
@@ -1103,7 +1105,9 @@ pub(super) fn delivery_steers(ctx: &Ctx, t: &Task, term: &Term) -> Result<bool> 
 
 /// Deliver to the task's running agent: steer a working steering-enabled turn
 /// (OMP or steering-enabled Antigravity CLI), otherwise start a new turn once
-/// the agent is ready for one.
+/// the agent is ready for one. It answers only what the journal held at
+/// `answers_upto`.
+#[allow(clippy::too_many_arguments)]
 fn send_to_terminal(
     ctx: &Ctx,
     c: &Caller,
@@ -1112,6 +1116,7 @@ fn send_to_terminal(
     term: &Term,
     path: &Path,
     message: &str,
+    answers_upto: u64,
 ) -> Result<Value> {
     let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
     let _terminal_guard = ctx.terminal_lock(&term.address)?;
@@ -1140,6 +1145,7 @@ fn send_to_terminal(
         via: SendVia::Send,
         terminal: term.address.clone(),
         started: None,
+        answers_upto: Some(answers_upto),
     };
     l.append(&c.actor(), ctx.now(), vec![entry(sent)])?;
     drop(l);
@@ -1283,6 +1289,7 @@ fn resume_with_message(
                 via: SendVia::Resume,
                 terminal: term.address.clone(),
                 started: None,
+                answers_upto: Some(state.last_seq),
             }),
         ]);
         j.lock()?.append(&c.actor(), ctx.now(), entries)?;
