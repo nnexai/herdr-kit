@@ -787,7 +787,8 @@ earlier unenroll lost its reply), the signed request is refused and the
 error names the two explicit recoveries: `kit-coord machines unenroll
 <machine> --local-only` forgets the machine on the origin without
 contacting it (refused while a task on it is open; host cleanup still
-pending is given up), and `kit-coord remote unpair --origin <core id>` on
+pending is given up and the task's tab released: the pane is the person's),
+and `kit-coord remote unpair --origin <core id>` on
 the host deletes that origin's key there under the same rule as `unpair`.
 Both are the person's commands. Unenrolment and placement never interleave:
 an unenrolment holds the machine's pairing lock throughout and checks for
@@ -847,7 +848,8 @@ tab intent carrying the original placement (machine, core id, Space, cwd,
 role, brief digest) before any host call that acts. Then `prepare` and
 `task.remote_prepared` (canonical cwd, checkout, pinned program), `launch`,
 and `res.created` with `task.started` in one append; the tab intent is
-consumed only by that start. Finally the tab is renamed only when it holds
+retired only by that start, by `task.remote_ambiguous` or by the task's
+close. Finally the tab is renamed only when it holds
 exactly this terminal, and the session is recorded. Any failure keeps the
 intent, and a refusal alone decides nothing: the starter or the watcher
 seals the host, and only a seal reply without a launch closes the task as
@@ -929,7 +931,9 @@ again.
 
 **Close.** Closing a remote task takes the drain lock and seals the host,
 which fences any start still in flight for good: a later `prepare` or
-`launch` is refused, and the starter abandons its intent. When the seal returns a launch
+`launch` is refused. `task.closed` retires the task's launch intent, so
+nothing is recovered or launched for a closed task, and a starter still in
+flight records nothing more. When the seal returns a launch
 the origin has not recorded yet, close records that agent as the task's
 first, so it is owned and released like any other. It then drains everything
 the host published (gaps an interrupted filing left are skipped) and only
@@ -940,8 +944,10 @@ finishes after the close appends nothing. An unreachable host is refused
 remote close, ordinary or discarding, leaves `remote_cleanup` pending in the
 journal: the watcher retries the host's `forget` until no terminal of the
 task runs there any more (the agent exited, or the person closed the pane;
-an agent a Herdr restart revived counts as running), then records the
-cleanup and releases the tab. The host keeps the task's seal as its tombstone.
+an agent a Herdr restart revived counts as running), then releases the tab
+and only after that records the cleanup, so an interrupted cleanup is
+retried and the retry records only what is missing. The host keeps the
+task's seal as its tombstone, and `forget` on it succeeds again unchanged.
 
 **Release.** Release never ends a remote delegate's pane. Ending or parking
 the last pane of a Space makes Herdr close that Space, Herdr has no

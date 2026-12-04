@@ -346,9 +346,19 @@ fn record_launch(
     record_start(&mut j.lock()?, actor, now, host, task, started, replaced)
 }
 
+/// Whether the task's remote tab intent is still open: no start, ambiguity
+/// or close retired it yet.
+fn intended(state: &State, task: &TaskId) -> bool {
+    state
+        .intents
+        .values()
+        .any(|i| i.task.as_ref() == Some(task) && i.r.remote.is_some())
+}
+
 /// Prepare and launch a task on its host from its recorded placement, and
-/// journal what the host prepared. The outer error is local; the inner one
-/// is the host's answer to `prepare` or `launch`.
+/// journal what the host prepared while its intent is open (a close may
+/// retire it meanwhile; the host's seal then refuses the launch). The outer
+/// error is local; the inner one is the host's answer to `prepare` or `launch`.
 #[allow(clippy::too_many_arguments)]
 fn prepare_and_launch(
     j: &Journal,
@@ -366,19 +376,22 @@ fn prepare_and_launch(
         Err(e) => return Ok(Err(e)),
     };
     if p.checkout.is_none() {
-        j.lock()?.append(
-            actor,
-            now(),
-            vec![(
-                Some(ws.clone()),
-                Some(task.clone()),
-                Kind::TaskRemotePrepared {
-                    cwd: prepared.cwd.clone(),
-                    checkout: prepared.checkout.clone(),
-                    exe: prepared.exe.clone(),
-                },
-            )],
-        )?;
+        let mut l = j.lock()?;
+        if intended(l.state(), task) {
+            l.append(
+                actor,
+                now(),
+                vec![(
+                    Some(ws.clone()),
+                    Some(task.clone()),
+                    Kind::TaskRemotePrepared {
+                        cwd: prepared.cwd.clone(),
+                        checkout: prepared.checkout.clone(),
+                        exe: prepared.exe.clone(),
+                    },
+                )],
+            )?;
+        }
     }
     Ok(host
         .call_as::<LaunchReply>("launch", &remote::task_arg(task.as_str()), None)
@@ -409,12 +422,7 @@ fn seal_then_decide(
         return Ok(Some(started));
     }
     let mut lock = j.lock()?;
-    let unsettled = lock
-        .state()
-        .intents
-        .values()
-        .any(|i| i.task.as_ref() == Some(task) && i.r.remote.is_some());
-    if unsettled {
+    if intended(lock.state(), task) {
         let close = RemoteClose {
             final_seq: Some(sealed.final_seq),
             discard_unread: false,
@@ -986,12 +994,7 @@ pub fn task_close(
     // start is in flight or its reply was lost) is recorded now, so the agent
     // is owned and what it filed drains against the original incarnation.
     if let Some(started) = &sealed.started {
-        let unrecorded = j
-            .read_state()?
-            .intents
-            .values()
-            .any(|i| i.task.as_ref() == Some(&t.id) && i.r.remote.is_some());
-        if unrecorded {
+        if intended(&j.read_state()?, &t.id) {
             record_launch(j, &c.actor(), ctx.now(), &host, &t.id, started).map_err(passed_on)?;
         }
     }
@@ -1021,8 +1024,10 @@ pub fn task_close(
 
 /// Remove a closed remote task's host records once its host is reachable
 /// and its agent no longer runs; a task closed without reading discards
-/// what is left. The host keeps the task's seal as its tombstone. Its tab is
-/// then released: what remains of the pane is the person's.
+/// what is left. The host keeps the task's seal as its tombstone. Then, from
+/// fresh state, its tab is released (what remains of the pane is the
+/// person's) and only after that the cleanup recorded: any durable prefix
+/// keeps it pending, and the retry appends only what is missing.
 pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64) -> Result<()> {
     let mut args = remote::task_arg(t.id.as_str());
     if t.remote_close.as_ref().is_some_and(|c| c.discard_unread) {
@@ -1031,18 +1036,22 @@ pub fn cleanup(paths: &CoordPaths, host: &Host, t: &Task, now: &dyn Fn() -> u64)
     host.call("forget", &args, None)?;
     let j = Journal::with_context(paths, super::new_op()?, None)?;
     let mut l = j.lock()?;
+    let state = l.state();
     let entry = |kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
-    let mut items = vec![entry(Kind::TaskRemoteCleanup {
-        pending: false,
-        summary: format!("{} removed its records of {}", host.machine, t.id.as_str()),
-    })];
-    if let Some(tab) = l.state().resources.iter().find(|r| {
+    let mut items = Vec::new();
+    if let Some(tab) = state.resources.iter().find(|r| {
         r.task.as_ref() == Some(&t.id) && r.r.r#type == ResType::Tab && r.owned && !r.released
     }) {
         items.push(entry(Kind::ResReleased {
             r#type: ResType::Tab,
             name: tab.r.name.clone(),
             note: Some(format!("agent ended on {}", host.machine)),
+        }));
+    }
+    if state.tasks.get(&t.id).is_some_and(|t| t.remote_cleanup.is_some()) {
+        items.push(entry(Kind::TaskRemoteCleanup {
+            pending: false,
+            summary: format!("{} removed its records of {}", host.machine, t.id.as_str()),
         }));
     }
     l.append(&Actor::Watcher, now(), items)?;

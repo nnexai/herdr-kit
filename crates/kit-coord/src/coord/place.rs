@@ -118,9 +118,10 @@ pub(super) fn launch_failed(
         None,
     )
 }
-/// Close a task whose launch never happened and release its intents; a task
-/// closed meanwhile only has its intents released. `remote` is how a remote
-/// task's sealed host was settled.
+/// Close a task whose launch never happened and release its local intents; a
+/// task closed meanwhile only has those released. A remote tab intent is
+/// retired by the close itself. `remote` is how a remote task's sealed host
+/// was settled.
 pub(super) fn abandon_launch(
     lock: &mut super::journal::Locked<'_>,
     actor: &super::kinds::Actor,
@@ -151,7 +152,7 @@ pub(super) fn abandon_launch(
         .state()
         .intents
         .values()
-        .filter(|i| i.task.as_ref() == Some(task))
+        .filter(|i| i.task.as_ref() == Some(task) && i.r.remote.is_none())
     {
         entries.push((
             Some(ws.clone()),

@@ -2831,6 +2831,187 @@ fn a_close_alone_schedules_host_cleanup() {
     assert!(env.tombstone_only(&task));
 }
 
+/// The origin's journal files with their bytes.
+fn journal_files(ctx: &Ctx) -> BTreeMap<PathBuf, Vec<u8>> {
+    std::fs::read_dir(&ctx.paths.journal)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, bytes)
+        })
+        .collect()
+}
+
+/// Replays every durable prefix of what was appended to the origin's journal
+/// since `before`: each prefix alone and followed by a torn, newline-less
+/// fragment of the next line, folded afresh, then fresh watcher passes, then
+/// `converged`. Host state stays as the action left it: the crash came after
+/// the host acted. Returns the kinds appended.
+fn every_durable_prefix(
+    env: &Env,
+    ctx: &Ctx,
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    converged: impl Fn(&str),
+) -> Vec<String> {
+    use std::io::Write;
+    let mut appended = Vec::new();
+    for (path, bytes) in journal_files(ctx) {
+        let old = before.get(&path).map_or(&[][..], Vec::as_slice);
+        assert!(bytes.starts_with(old), "{} was rewritten", path.display());
+        for line in bytes[old.len()..].split_inclusive(|b| *b == b'\n') {
+            let entry: Value = serde_json::from_slice(line).unwrap();
+            appended.push((entry["seq"].as_u64().unwrap(), path.clone(), line.to_vec()));
+        }
+    }
+    appended.sort();
+    let append = |path: &Path, bytes: &[u8]| {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    };
+    for k in 0..=appended.len() {
+        for torn in [false, true] {
+            if torn && k == appended.len() {
+                continue;
+            }
+            for path in journal_files(ctx).into_keys() {
+                std::fs::remove_file(path).unwrap();
+            }
+            for (path, bytes) in before {
+                std::fs::write(path, bytes).unwrap();
+            }
+            for (_, path, line) in &appended[..k] {
+                append(path, line);
+            }
+            if torn {
+                let (_, path, line) = &appended[k];
+                append(path, &line[..line.len() / 2]);
+            }
+            let _ = std::fs::remove_file(&ctx.paths.state);
+            let mut core = Core::new("development".into(), 0);
+            for _ in 0..3 {
+                env.later(130_000);
+                env.watch(ctx, &mut core);
+            }
+            converged(&format!("prefix {k}{}", if torn { " and a torn line" } else { "" }));
+        }
+    }
+    appended
+        .iter()
+        .map(|(_, _, line)| serde_json::from_slice::<Value>(line).unwrap()["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// t9 finding 3: whatever prefix of a cleanup's append survives a crash, the
+/// cleanup stays pending until its tab is released, and its retry appends
+/// only what is missing.
+#[test]
+fn every_durable_prefix_of_a_cleanup_completes_it() {
+    let env = Env::new();
+    let ctx = env.origin();
+    let (_, task) = env.started(&ctx);
+    env.report(done("finished"));
+    ingest::drain(&env.pinned(&ctx), &ctx.paths, &task, &|| NOW).unwrap();
+    let out = place::task_close(&ctx, &person(), &task, "done", None, false).unwrap();
+    let closed = out["seq"].as_u64().unwrap();
+    env.finish("t1");
+    let tab = address("t1");
+    let before = journal_files(&ctx);
+    let mut core = Core::new("development".into(), 0);
+    env.watch(&ctx, &mut core);
+    let kinds = every_durable_prefix(&env, &ctx, &before, |at| {
+        let j = ctx.journal().unwrap();
+        let state = j.read_state().unwrap();
+        assert!(env.tombstone_only(&task), "{at}");
+        assert!(state.tasks[&task].remote_cleanup.is_none(), "{at}");
+        let tabs: Vec<_> = state.resources.iter().filter(|r| r.r.name == tab).collect();
+        assert!(tabs.len() == 1 && tabs[0].released, "{at}: {tabs:?}");
+        let after = j.read_after(closed).unwrap();
+        let count = |kind: &str, field: &str, value: Value| {
+            after.iter().filter(|e| e.kind == kind && e.data[field] == value).count()
+        };
+        assert_eq!(count("res.released", "name", json!(tab)), 1, "{at}");
+        assert_eq!(count("task.remote_cleanup", "pending", json!(false)), 1, "{at}");
+        assert!(state.anomalies.is_empty(), "{at}: {:?}", state.anomalies);
+        let w = env.w();
+        let calls = &w.host_calls;
+        assert!(calls.iter().all(|c| !c.starts_with("kill") && !c.starts_with("rm")), "{at}");
+    });
+    assert!(kinds.iter().any(|k| k == "res.released"), "{kinds:?}");
+    assert!(kinds.iter().any(|k| k == "task.remote_cleanup"), "{kinds:?}");
+}
+
+/// t9 finding 4: a close retires the task's remote launch intent, also when
+/// the starter exited before `prepare`, and a seal that abandons a start
+/// leaves none behind at any durable prefix.
+#[test]
+fn a_close_retires_the_remote_intent_on_every_durable_prefix() {
+    // The starter exited before prepare; the person closes the task.
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    env.w().fail_once.push("prepare".into());
+    let err = place::task_start(&ctx, &person(), &env.args(&ws, "coord-default")).unwrap_err();
+    assert_eq!(code(&err), "remote_unreachable", "{err:#}");
+    assert_eq!(ctx.journal().unwrap().read_state().unwrap().intents.len(), 1);
+    place::task_close(&ctx, &person(), &task, "not needed", None, false).unwrap();
+    assert!(ctx.journal().unwrap().read_state().unwrap().intents.is_empty());
+    env.w().execs.clear();
+    let mut core = Core::new("development".into(), 0);
+    for _ in 0..2 {
+        env.later(130_000);
+        env.watch(&ctx, &mut core);
+    }
+    let state = ctx.journal().unwrap().read_state().unwrap();
+    assert!(state.intents.is_empty());
+    assert!(state.anomalies.is_empty(), "{:?}", state.anomalies);
+    assert!(state.tasks[&task].remote_cleanup.is_none());
+    let execs = env.w().execs.clone();
+    assert!(
+        execs.iter().all(|v| !["status", "prepare", "launch"].contains(&v.as_str())),
+        "{execs:?}"
+    );
+    assert!(env.tombstone_only(&task));
+
+    // A start refused before dispatch is abandoned by its seal.
+    let env = Env::new();
+    let ctx = env.origin();
+    let ws = env.ws(&ctx);
+    let task = TaskId::new(&ws, 1);
+    let gate: Stall = Arc::new((Mutex::new(false), Condvar::new()));
+    env.w().hold = Some(Hold {
+        verb: "prepare",
+        served: false,
+        gate: gate.clone(),
+    });
+    let args = env.args(&ws, "coord-default");
+    let before = std::thread::scope(|scope| {
+        let starter = scope.spawn(|| place::task_start(&env.origin(), &person(), &args));
+        wait_until("the prepare", || env.w().execs.iter().any(|v| v == "prepare"));
+        env.allow_roles(&["claude-role"]);
+        let before = journal_files(&ctx);
+        release(&gate);
+        let err = starter.join().unwrap().unwrap_err();
+        assert_eq!(code(&err), "remote_role_not_allowed", "{err:#}");
+        before
+    });
+    let kinds = every_durable_prefix(&env, &ctx, &before, |at| {
+        let state = ctx.journal().unwrap().read_state().unwrap();
+        let t = &state.tasks[&task];
+        assert_eq!(t.state, TaskState::Closed, "{at}");
+        assert_eq!(t.outcome, Some(super::kinds::TaskOutcome::Abandoned), "{at}");
+        assert!(state.intents.is_empty(), "{at}");
+        let never = kinds_of(&ctx, "res.released");
+        assert!(never.iter().all(|e| e.data["note"] != "never created"), "{at}");
+        assert!(t.remote_cleanup.is_none(), "{at}");
+        assert!(env.tombstone_only(&task), "{at}");
+        assert!(state.anomalies.is_empty(), "{at}: {:?}", state.anomalies);
+    });
+    assert!(kinds.iter().any(|k| k == "task.closed"), "{kinds:?}");
+}
+
 /// Finding 5: an unenroll whose reply was lost is never retried on trust:
 /// the retry names the explicit recoveries, and each side can forget the
 /// pairing alone. Seal tombstones never block unpairing.
@@ -2878,6 +3059,10 @@ fn a_lost_unenroll_reply_is_recovered_explicitly() {
         given_up.data["summary"],
         format!("{MACHINE} was unenrolled; any records it holds stay there")
     );
+    // The retained tab is released first: nothing can verify it any more.
+    let released = kinds_of(&ctx, "res.released").pop().unwrap();
+    assert_eq!(released.data["name"], address("t1"));
+    assert!(released.seq < given_up.seq);
     // On the host the person removes the key once nothing but tombstones remains.
     assert_eq!(code(&host::unpair(&hctx, ORIGIN).unwrap_err()), "remote_tasks_remain");
     std::fs::remove_dir_all(env.host_dir(&task)).unwrap();

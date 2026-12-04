@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use super::Ctx;
 use super::adapter::{Exec, MachineInfo, Term, error_kind};
 use super::error;
-use super::kinds::{Actor, HostRef, Kind, RemoteStart};
+use super::kinds::{Actor, HostRef, Kind, RemoteStart, ResType};
 use super::state::{Task, TaskState};
 use super::paths::CoordPaths;
 
@@ -903,24 +903,39 @@ pub fn unenroll(ctx: &Ctx, actor: &Actor, machine: &str, local_only: bool) -> Re
         })?;
     }
     let mut lock = j.lock()?;
-    let summary = format!("{machine} was unenrolled; any records it holds stay there");
-    let given_up: Vec<_> = lock
-        .state()
+    let state = lock.state();
+    let pending: Vec<&Task> = state
         .tasks
         .values()
         .filter(on_machine)
         .filter(|t| t.remote_cleanup.is_some())
-        .map(|t| {
-            let kind = Kind::TaskRemoteCleanup {
-                pending: false,
-                summary: summary.clone(),
-            };
-            (Some(t.ws.clone()), Some(t.id.clone()), kind)
-        })
         .collect();
-    if !given_up.is_empty() {
-        lock.append(actor, ctx.now(), given_up)?;
+    let entry = |t: &Task, kind: Kind| (Some(t.ws.clone()), Some(t.id.clone()), kind);
+    // Nothing can verify or release a tab once its machine is gone: the pane
+    // is the person's. Releases come first, so any durable prefix leaves the
+    // cleanup pending for a retry.
+    let mut items = Vec::new();
+    for t in &pending {
+        for tab in state.resources.iter().filter(|r| {
+            r.task.as_ref() == Some(&t.id) && r.r.r#type == ResType::Tab && r.owned && !r.released
+        }) {
+            let kind = Kind::ResReleased {
+                r#type: ResType::Tab,
+                name: tab.r.name.clone(),
+                note: Some(format!("{machine} was unenrolled; the pane is the person's")),
+            };
+            items.push(entry(t, kind));
+        }
     }
+    let summary = format!("{machine} was unenrolled; any records it holds stay there");
+    for t in &pending {
+        let kind = Kind::TaskRemoteCleanup {
+            pending: false,
+            summary: summary.clone(),
+        };
+        items.push(entry(t, kind));
+    }
+    lock.append(actor, ctx.now(), items)?;
     drop(lock);
     machines.machines.remove(machine);
     machines.save(&ctx.paths)?;

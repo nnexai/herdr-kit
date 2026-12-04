@@ -615,6 +615,11 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 });
             }
             t.remote_close = remote;
+            // A closed task is never launched: its remote tab intent is
+            // retired, as a start or an ambiguity retires it.
+            let task = e.task.clone();
+            s.intents
+                .retain(|_, i| !(i.r.remote.is_some() && i.task == task));
         }
         Kind::TaskRemotePrepared { cwd, checkout, exe } => {
             let task = e.task.clone();
