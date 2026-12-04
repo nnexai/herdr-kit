@@ -326,6 +326,7 @@ fn reason_name(name: &str) -> &str {
         "session_recorded" => "no_session",
         "nothing_running" => "program_running",
         "tabs_released" => "tabs_open",
+        "remote_launch_settled" => "launch_unresolved",
         "no_terminal_inside" => "terminal_in_worktree",
         _ => name,
     }
@@ -554,10 +555,27 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             retained: None,
         });
     }
+    // A task whose launch is unresolved can still gain an owned tab: the
+    // workstream is retained until it settled, and the recheck retries.
+    let unsettled = initial
+        .tasks
+        .values()
+        .filter(|t| t.ws == *id && t.launch_unresolved)
+        .filter_map(|t| t.host.as_ref().map(|h| (t, h.machine.as_str())))
+        .map(|(t, machine)| match t.remote_ambiguous {
+            Some(_) => remote::unproven_dispatch(t.id.as_str(), machine),
+            None => format!(
+                "a launch of {} may still create a pane on {machine}; Kit records it once {machine} is reachable",
+                t.id.as_str()
+            ),
+        })
+        .next();
     let mut result = Outcome {
         cleaned: false,
         released: vec![],
-        retained: None,
+        retained: unsettled.map(|detail| {
+            retained(vec![check("remote_launch_settled", false, Some(detail))], ctx.now())
+        }),
     };
     let mut changed = false;
     for typ in [
@@ -591,12 +609,20 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
                 && remote::qualifier_of(&rec.r.name).is_some()
             {
                 if result.retained.is_none() {
-                    result.retained = Some(workstream.retained.clone().unwrap_or_else(|| {
-                        retained(
-                            vec![check("remote_release_by_command", false, None)],
-                            ctx.now(),
-                        )
-                    }));
+                    // A retention the unresolved launch caused says nothing
+                    // of the tab its settlement recorded.
+                    result.retained = Some(
+                        workstream
+                            .retained
+                            .clone()
+                            .filter(|r| r.reason_code != "launch_unresolved")
+                            .unwrap_or_else(|| {
+                                retained(
+                                    vec![check("remote_release_by_command", false, None)],
+                                    ctx.now(),
+                                )
+                            }),
+                    );
                 }
                 continue;
             }

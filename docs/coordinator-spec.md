@@ -1050,7 +1050,13 @@ occupancy; close this pane when done"), and workstream release reports it as
 retained. The host's records are removed by the cleanup that the task's
 close scheduled. Remote
 release never closes a tab or a Space, and reconcile never renames a remote
-tab. The watcher's own rechecks never call a host for a remote tab.
+tab. The watcher's own rechecks never call a host for a remote tab. A
+workstream is not cleaned while a task of it has an unresolved launch,
+which can still add an owned tab: release still releases what it can, then
+retains the workstream (`launch_unresolved`, with the failed check
+`remote_launch_settled` naming the task and machine) and reports it as
+not cleaned; the Board shows it, and the watcher's recheck cleans it once
+the launch settled and every owned tab is released.
 
 **Scope of v1.** Rung 3 into existing Spaces and rung 2 after it, with `omp`
 roles only; `task start --on <machine>` states the intended machine and must

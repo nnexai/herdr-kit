@@ -3983,3 +3983,73 @@ fn every_durable_prefix_of_a_late_pane_settlement_completes_it() {
     });
     assert!(kinds.iter().any(|k| k == "task.remote_cleanup"), "{kinds:?}");
 }
+
+/// t15 blocker 2: a workstream released while a launch of its task is
+/// unresolved, after a connected close or an offline discarding one, is
+/// retained and shown; the late pane becomes its owned tab, and only once
+/// that is released does the watcher's recheck clean the workstream.
+#[test]
+fn a_workstream_released_before_late_launch_proof_is_retained_until_it_settles() {
+    for offline in [false, true] {
+        let env = Env::new();
+        let ctx = env.origin();
+        let (ws, task) = if offline {
+            let task = start_losing_launch(&env, &ctx);
+            env.w().deferred_run = true;
+            let answer = close_over_an_accepted_launch(&env, &ctx, &task, || {});
+            assert_eq!(remote::refusal(&answer.unwrap_err()), Some("launch_ambiguous"));
+            (task_of(&ctx, &task).ws, task)
+        } else {
+            start_with_deferred_run(&env, &ctx)
+        };
+        place::ws_close(&ctx, &person(), &ws, "done", super::kinds::WsOutcome::Abandoned).unwrap();
+        let j = ctx.journal().unwrap();
+        let release = || {
+            release::release_ws(&ctx, &j, &person().actor(), &ws, release::Mode::Command).unwrap()
+        };
+        let outcome = release();
+        assert!(!outcome.cleaned, "offline={offline}");
+        assert_eq!(outcome.retained.unwrap().reason_code, "launch_unresolved", "offline={offline}");
+        let state = j.read_state().unwrap();
+        let board = super::views::board(&state, None, NOW, false);
+        let shown = board["workstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == json!(ws))
+            .cloned()
+            .unwrap();
+        assert_eq!(shown["retained"]["reason_code"], "launch_unresolved", "{shown}");
+        assert_eq!(shown["tasks"][0]["launch_unresolved"], true, "{shown}");
+        assert!(shown["tasks"][0]["remote_cleanup"].is_string(), "{shown}");
+        env.w().machine_state = "connected".into();
+        let mut core = Core::new("development".into(), 0);
+        retained_unsettled(&env, &ctx, &mut core, &task);
+        let retained = |at: &str| {
+            let w = j.read_state().unwrap().workstreams[&ws].clone();
+            assert_eq!(w.state, WsState::Closed, "offline={offline} {at}");
+            assert!(w.retained.is_some(), "offline={offline} {at}");
+        };
+        retained("unsettled");
+        // The pane appears: it is the workstream's owned tab now.
+        env.appear();
+        for _ in 0..2 {
+            env.later(130_000);
+            env.watch(&ctx, &mut core);
+        }
+        let tab = address("t1");
+        assert_eq!(task_tabs(&ctx, &task), [(tab.clone(), true, false)], "offline={offline}");
+        retained("pane running");
+        // The person ends it; the watcher's recheck cleans the workstream.
+        env.finish("t1");
+        for _ in 0..2 {
+            env.later(130_000);
+            env.watch(&ctx, &mut core);
+        }
+        assert_eq!(task_tabs(&ctx, &task), [(tab, true, true)], "offline={offline}");
+        assert_eq!(j.read_state().unwrap().workstreams[&ws].state, WsState::Cleaned);
+        assert!(release().cleaned, "offline={offline}");
+        assert_eq!(env.runs(), 1, "offline={offline}");
+        no_kill_or_rm(&env);
+    }
+}
