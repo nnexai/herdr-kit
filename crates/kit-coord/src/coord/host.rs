@@ -1372,7 +1372,12 @@ fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
         return Err(refuse("terminal_live", "a terminal of the task is still running"));
     }
     let dir = s.dir(task);
-    if !seal.forgotten {
+    if seal.forgotten {
+        // A crash after the rename, or a failed directory sync, can leave
+        // the commitment visible but not yet durable: make it so first.
+        File::open(dir.join("sealed.json"))?.sync_all()?;
+        File::open(&dir)?.sync_all()?;
+    } else {
         write_json(
             &dir.join("sealed.json"),
             &Sealed {
@@ -1381,10 +1386,11 @@ fn forget(s: &Served<'_>, task: &TaskId, discard: bool) -> Result<Value> {
             },
         )?;
     }
-    // The committed seal alone decides from here, so the removals need no
-    // order and no sync between them: whichever records a crash or failed
-    // unlink leaves, the retry consults none of them, and every launch stays
-    // refused by the record, the dispatch mark or the seal that is left.
+    // The commitment is durable on every route, and alone decides from here,
+    // so the removals need no order and no sync between them:
+    // whichever records a crash or failed unlink leaves, the retry consults
+    // none of them, and every launch stays refused by the record, the
+    // dispatch mark or the seal that is left.
     no_links(&dir, SymlinkMessage::WithPath)?;
     for record in fs::read_dir(&dir)? {
         let record = record?;

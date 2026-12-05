@@ -4299,3 +4299,68 @@ fn forget_refuses_an_unproven_or_live_dispatch_and_commits_nothing() {
     assert_eq!(env.runs(), 1);
     no_kill_or_rm(&env);
 }
+
+/// t19 blocker: a retry that finds the removal already recorded, in a seal
+/// a crash left visible without its directory sync, first makes that seal
+/// durable and removes nothing while it cannot: the fault is a task directory
+/// whose mode forbids opening it for its sync. The old code also stops on
+/// that fault (at its `read_dir`), so this guards that a failed barrier
+/// removes nothing and a clean retry finishes; that the barrier comes before
+/// the first unlink is shown by syscall tracing outside the suite.
+#[test]
+fn a_visible_forget_commitment_is_made_durable_before_any_record_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let ctx = env.origin();
+    let (task, before, after, _, pane) = forget_after_a_removed_late_pane(&env, &ctx);
+    let dir = env.host_dir(&task);
+    let seal = dir.join("sealed.json");
+    let forget = || env.pinned(&ctx).call("forget", &remote::task_arg(task.as_str()), None);
+    let launch_refused = |at: &str| {
+        let err = orphan_launch(&env, &task).unwrap_err();
+        let why = remote::refusal(&err);
+        assert!(matches!(why, Some("task_sealed" | "launch_ambiguous")), "{at}: {err:#}");
+    };
+    let runs = env.runs();
+    // `before` with its seal rewritten in place to record the removal, as a
+    // rename the crash interrupted before its directory sync leaves it.
+    let visible = || {
+        restore(&dir, &before);
+        let mut sealed: Value =
+            serde_json::from_slice(before[Path::new("sealed.json")].as_ref().unwrap()).unwrap();
+        sealed["forgotten"] = json!(true);
+        std::fs::write(&seal, serde_json::to_vec(&sealed).unwrap()).unwrap();
+        let prefix = snapshot(&dir);
+        assert!(prefix.contains_key(Path::new("outcome.json")), "{:?}", prefix.keys());
+        assert!(prefix.contains_key(Path::new("dispatched.json")), "{:?}", prefix.keys());
+        prefix
+    };
+    let prefix = visible();
+    // The barrier fails: nothing is removed and the seal is unchanged.
+    let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o300);
+    let failed = forget();
+    mode(0o700);
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(snapshot(&dir) == prefix);
+    launch_refused("barrier failed");
+    assert_eq!(env.runs(), runs);
+    // The retry on the same boot finishes.
+    forget().unwrap();
+    assert!(snapshot(&dir) == after);
+    launch_refused("forgotten");
+    assert_eq!(env.runs(), runs);
+    no_kill_or_rm(&env);
+    // A pane of the task runs again: the retry still waits for it.
+    let prefix = visible();
+    assert!(pane.live());
+    env.w().terms.insert("t1".into(), pane);
+    let err = forget().unwrap_err();
+    assert_eq!(remote::refusal(&err), Some("terminal_live"), "{err:#}");
+    assert!(snapshot(&dir) == prefix);
+    env.finish("t1");
+    forget().unwrap();
+    assert!(snapshot(&dir) == after);
+    assert_eq!(env.runs(), runs);
+    no_kill_or_rm(&env);
+}
