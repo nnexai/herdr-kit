@@ -12,7 +12,9 @@ pub mod exec;
 pub mod ext;
 pub mod fold;
 pub mod git;
+pub mod host;
 pub mod ids;
+pub mod ingest;
 pub mod journal;
 pub mod kinds;
 pub mod launch;
@@ -21,6 +23,11 @@ pub mod paths;
 pub mod place;
 pub mod reconcile;
 pub mod release;
+pub mod remote;
+pub mod remote_place;
+pub mod remote_worker;
+#[cfg(test)]
+mod remote_tests;
 pub mod role;
 pub mod rules;
 pub mod state;
@@ -79,11 +86,7 @@ impl Ctx {
     }
 
     pub fn cli(&self) -> String {
-        self.cli_argv()
-            .iter()
-            .map(|s| shell_quote(s))
-            .collect::<Vec<_>>()
-            .join(" ")
+        shell_join(&self.cli_argv())
     }
 
     pub fn cli_argv(&self) -> Vec<String> {
@@ -153,10 +156,19 @@ fn shell_quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
+/// `argv` as one shell command line.
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|s| shell_quote(s))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 pub enum Output {
     Json(serde_json::Value),
     Text(String),
+    /// A JSON reply on standard output that ends the process with this code.
+    Exit(serde_json::Value, i32),
 }
 
 pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
@@ -172,6 +184,20 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
     let mut ctx = Ctx::new(root)?;
     ctx.cause = args.cause;
     let cmd = args.command;
+    if let C::Remote(cli::RemoteArgs {
+        verb: cli::RemoteVerb::Serve,
+    }) = &cmd
+    {
+        // A host verb answers with exactly one JSON object on stdout.
+        let terminal = std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let limit = (remote::MAX_HEADER + remote::MAX_BODY + 2) as u64;
+        let mut input = Vec::new();
+        std::io::stdin().take(limit).read_to_end(&mut input)?;
+        let answer = host::serve(&ctx, terminal.as_deref(), &input);
+        return Ok(Output::Exit(answer.reply, answer.exit));
+    }
     let read_only = matches!(
         &cmd,
         C::Status { .. }
@@ -194,8 +220,37 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
     let caller = if read_only {
         Caller::Person { terminal: None }
     } else {
-        caller::resolve(ctx.hc.as_ref())?
+        caller::resolve(&ctx)?
     };
+    if matches!(caller, Caller::RemoteDelegate { .. }) {
+        // A remote delegate files into its host outbox and can do nothing else.
+        return Ok(Output::Json(match cmd {
+            C::Report {
+                outcome,
+                summary,
+                result,
+                attach,
+                attach_ref,
+            } => host::file(
+                &ctx,
+                &caller,
+                host::Filing::Report {
+                    outcome,
+                    summary: &summary,
+                    result: result.as_deref(),
+                    attach: &attach,
+                    attach_ref: &attach_ref,
+                },
+            )?,
+            C::Note { text } => host::file(&ctx, &caller, host::Filing::Note(&text))?,
+            _ => {
+                return Err(error::refused(
+                    "forbidden_caller",
+                    "a remote delegate can only report and note",
+                ));
+            }
+        }));
+    }
     let person = matches!(caller, Caller::Person { .. });
     let coordinator = matches!(caller, Caller::Coordinator);
     let delegate = matches!(caller, Caller::Delegate { .. });
@@ -210,6 +265,8 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
             | C::Rate { .. }
             | C::Config { .. }
             | C::Say { .. }
+            | C::Machines { .. }
+            | C::Remote(_)
             | C::Artifacts {
                 command:
                     ArtifactsCommand::Open { .. }
@@ -277,12 +334,14 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
                 task,
                 reason,
                 outcome,
+                discard_unread,
             } => place::task_close(
                 &ctx,
                 &caller,
                 &TaskId::parse(&task)?,
                 &reason,
                 outcome.map(Into::into),
+                discard_unread,
             )?,
         },
         C::Report {
@@ -497,6 +556,23 @@ pub async fn run(root: &Path, args: cli::CoordArgs) -> Result<Output> {
             command: ConfigCommand::Set { key, value },
         } => place::config_set(&ctx, &caller, &key, &value)?,
         C::Stats { since, .. } => place::stats(&ctx, since.as_deref())?,
+        C::Remote(args) => match args.verb {
+            cli::RemoteVerb::Pair { origin, key_file } => host::pair(&ctx, &origin, &key_file)?,
+            cli::RemoteVerb::Unpair { origin } => host::unpair(&ctx, &origin)?,
+            cli::RemoteVerb::Serve => unreachable!("served before caller resolution"),
+        },
+        C::Machines { command } => match command {
+            cli::MachinesCommand::Keygen { file } => remote::keygen(&file)?,
+            cli::MachinesCommand::Enroll {
+                name,
+                host_cli,
+                host_data_dir,
+                key_file,
+            } => remote::enroll(&ctx, &name, &host_cli, &host_data_dir, &key_file)?,
+            cli::MachinesCommand::Unenroll { name, local_only } => {
+                remote::unenroll(&ctx, &caller.actor(), &name, local_only)?
+            }
+        },
     };
     Ok(Output::Json(value))
 }

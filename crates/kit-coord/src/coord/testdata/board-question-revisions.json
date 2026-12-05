@@ -1,0 +1,200 @@
+{
+  "newer_linked": {
+    "attention": [
+      {
+        "id": "blocked-4",
+        "kind": "task_question",
+        "options": [
+          "red",
+          "blue"
+        ],
+        "qid": "q2",
+        "seq": 4,
+        "since_ms": 1794500065000,
+        "task": "ws-k3m2ab-t1",
+        "text": "B?",
+        "ws": "ws-k3m2ab"
+      },
+      {
+        "id": "q-5",
+        "kind": "question",
+        "options": [
+          "x",
+          "y"
+        ],
+        "qid": "q1",
+        "seq": 5,
+        "since_ms": 1794500066000,
+        "task": "ws-k3m2ab-t1",
+        "text": "About A?",
+        "ws": "ws-k3m2ab"
+      }
+    ],
+    "generated_at_ms": 1794500070000,
+    "journal_seq": 7,
+    "open_questions": [
+      {
+        "options": [
+          "x",
+          "y"
+        ],
+        "qid": "q1",
+        "seq": 5,
+        "since_ms": 1794500066000,
+        "task": "ws-k3m2ab-t1",
+        "text": "About A?",
+        "ws": "ws-k3m2ab"
+      },
+      {
+        "options": [
+          "red",
+          "blue"
+        ],
+        "qid": "q2",
+        "seq": 7,
+        "since_ms": 1794500069000,
+        "task": "ws-k3m2ab-t1",
+        "text": "About B?",
+        "ws": "ws-k3m2ab"
+      }
+    ],
+    "schema_version": 1,
+    "workstreams": [
+      {
+        "closed_ms": null,
+        "delivery_target": null,
+        "id": "ws-k3m2ab",
+        "last_event_ms": 1794500069000,
+        "opened_ms": 1794500064000,
+        "repo": null,
+        "retained": null,
+        "space": null,
+        "state": "open",
+        "summary": null,
+        "tasks": [
+          {
+            "brief_path": "briefs/ws-k3m2ab-t1.md",
+            "harness": "omp",
+            "host": "local",
+            "host_state": "connected",
+            "id": "ws-k3m2ab-t1",
+            "last_event_ms": 1794500069000,
+            "model": null,
+            "needs_you": true,
+            "nudges": 0,
+            "number": 1,
+            "placed_ms": 1794500064000,
+            "placement_reason": "same workstream",
+            "rejected_rungs": [],
+            "report": "question",
+            "result_path": null,
+            "role": "coord-default",
+            "rung": 2,
+            "space_id": "sp1",
+            "stalled": false,
+            "start_blocked": false,
+            "started_ms": 1794500064000,
+            "state": "reported",
+            "state_since_ms": 1794500067000,
+            "summary": "B?",
+            "tab_id": "tb1",
+            "terminal": "t31",
+            "title": "Reproduce the login failure"
+          }
+        ],
+        "title": "Fix login flow"
+      }
+    ]
+  },
+  "older_open": {
+    "attention": [
+      {
+        "id": "blocked-4",
+        "kind": "task_question",
+        "options": null,
+        "seq": 4,
+        "since_ms": 1794500065000,
+        "task": "ws-k3m2ab-t1",
+        "text": "B?",
+        "ws": "ws-k3m2ab"
+      },
+      {
+        "id": "q-5",
+        "kind": "question",
+        "options": [
+          "x",
+          "y"
+        ],
+        "qid": "q1",
+        "seq": 5,
+        "since_ms": 1794500066000,
+        "task": "ws-k3m2ab-t1",
+        "text": "About A?",
+        "ws": "ws-k3m2ab"
+      }
+    ],
+    "generated_at_ms": 1794500068000,
+    "journal_seq": 6,
+    "open_questions": [
+      {
+        "options": [
+          "x",
+          "y"
+        ],
+        "qid": "q1",
+        "seq": 5,
+        "since_ms": 1794500066000,
+        "task": "ws-k3m2ab-t1",
+        "text": "About A?",
+        "ws": "ws-k3m2ab"
+      }
+    ],
+    "schema_version": 1,
+    "workstreams": [
+      {
+        "closed_ms": null,
+        "delivery_target": null,
+        "id": "ws-k3m2ab",
+        "last_event_ms": 1794500067000,
+        "opened_ms": 1794500064000,
+        "repo": null,
+        "retained": null,
+        "space": null,
+        "state": "open",
+        "summary": null,
+        "tasks": [
+          {
+            "brief_path": "briefs/ws-k3m2ab-t1.md",
+            "harness": "omp",
+            "host": "local",
+            "host_state": "connected",
+            "id": "ws-k3m2ab-t1",
+            "last_event_ms": 1794500067000,
+            "model": null,
+            "needs_you": true,
+            "nudges": 0,
+            "number": 1,
+            "placed_ms": 1794500064000,
+            "placement_reason": "same workstream",
+            "rejected_rungs": [],
+            "report": "question",
+            "result_path": null,
+            "role": "coord-default",
+            "rung": 2,
+            "space_id": "sp1",
+            "stalled": false,
+            "start_blocked": false,
+            "started_ms": 1794500064000,
+            "state": "reported",
+            "state_since_ms": 1794500067000,
+            "summary": "B?",
+            "tab_id": "tb1",
+            "terminal": "t31",
+            "title": "Reproduce the login failure"
+          }
+        ],
+        "title": "Fix login flow"
+      }
+    ]
+  }
+}

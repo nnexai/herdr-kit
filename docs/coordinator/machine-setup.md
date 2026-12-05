@@ -225,3 +225,67 @@ installed there. To give a second machine a similar setup, write its role
 files from an example or by hand. Do not copy another machine's data
 directory or coordinator state. Afterwards, check `kit-coord roles` and
 `kit-coord roles --guidance` on that machine.
+
+## 5. Pair a delegate host
+
+A coordinator (the *origin*) can place delegates on another Herdr machine
+you added with `hc machine add` once you pair the two by hand. The pairing
+key authorizes the origin. Its core id is public, and any Herdr peer that
+may `hc exec` on the host already acts as your user there, so no remote
+request can install or replace a key. You move the key file yourself.
+
+1. On the origin, make a key file. Only its fingerprint is printed:
+
+   ```sh
+   kit-coord machines keygen ~/pair-<host>.key
+   hc server status --json      # the origin's core id is core.id
+   ```
+
+2. Copy the file to the host, for example
+   `scp ~/pair-<host>.key <host>:pair.key`. Keep it mode 0600.
+3. On the host, list the origin in `<host data>/coord/delegate.json` with the
+   roots and roles it may use, then install the key as yourself (not from a
+   delegate terminal):
+
+   ```json
+   {"origins": {"<origin core id>": {"name": "workstation", "cwd_roots": ["/path/to/src"], "roles": ["coord-default"]}}}
+   ```
+
+   ```sh
+   kit-coord --data-dir <host data> remote pair --origin <origin core id> --key-file ~/pair.key
+   ```
+
+4. On the origin, enroll the machine. It proves the pairing with a signed
+   `hello` before it records anything; if the host does not hold the same
+   key, nothing is kept and the error shows the `remote pair` command to run:
+
+   ```sh
+   kit-coord machines enroll <host> --host-cli <host kit-coord> \
+     --host-data-dir <host data> --key-file ~/pair-<host>.key
+   ```
+
+5. Delete the key file on both machines.
+
+`kit-coord machines unenroll <host>` undoes the pairing once every task on
+the host is closed: the host deletes its key once it holds nothing of the
+origin's tasks but their small close markers, then the origin deletes its
+own. To pair again, start from step 1.
+
+If the unenroll is refused because the host does not accept this origin's
+key any more (for example, an earlier unenroll removed it there but its
+answer never arrived), finish on the origin without contacting the host:
+
+```sh
+kit-coord machines unenroll <host> --local-only
+```
+
+If instead the host still holds the key but cannot be reached from the
+origin, remove it on the host yourself, then run the `--local-only` command
+on the origin:
+
+```sh
+kit-coord --data-dir <host data> remote unpair --origin <origin core id>
+```
+
+Both refuse while tasks remain: close them first. The close markers stay in
+`<host data>/coord/remote/<origin core id>/` until you delete that directory.

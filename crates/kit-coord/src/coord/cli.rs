@@ -229,6 +229,83 @@ pub enum CoordCommand {
     },
     /// Run the coordinator watcher in the foreground.
     Watch,
+    /// Pair this machine, as a delegate host, with an origin coordinator.
+    Remote(RemoteArgs),
+    /// Pair this coordinator with delegate host machines.
+    Machines {
+        #[command(subcommand)]
+        command: MachinesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MachinesCommand {
+    /// Write a new random pairing key to a new file (mode 0600). Move it to
+    /// the host yourself, for example with `scp`; only its fingerprint is shown.
+    Keygen {
+        /// The file to create; an existing path is refused.
+        file: PathBuf,
+    },
+    /// Enroll a Herdr machine as a delegate host. Its operator must first add
+    /// this coordinator to the host's delegate.json and run `remote pair`
+    /// there with the same key file.
+    Enroll {
+        /// The Herdr machine name, as `hc machine ls` shows it.
+        name: String,
+        /// The absolute path of kit-coord on the host. Not the global
+        /// `--data-dir`, which is this coordinator's own data root.
+        #[arg(long)]
+        host_cli: PathBuf,
+        /// The absolute data directory kit-coord uses on the host.
+        #[arg(long)]
+        host_data_dir: PathBuf,
+        /// The pairing key file from `machines keygen`.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Unenroll a machine: it forgets this coordinator's key, then this
+    /// coordinator forgets the machine and its own key. Every task on it
+    /// must be closed.
+    Unenroll {
+        /// The enrolled machine name.
+        name: String,
+        /// Forget the machine here without contacting it, for example when
+        /// it already forgot this coordinator's key because an earlier
+        /// unenroll lost its reply. Records it holds stay there.
+        #[arg(long)]
+        local_only: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RemoteArgs {
+    #[command(subcommand)]
+    pub verb: RemoteVerb,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteVerb {
+    /// Answer one signed request of an enrolled origin read from standard input.
+    #[command(hide = true)]
+    Serve,
+    /// Install the pairing key of an origin already listed in delegate.json
+    /// from the key file its person made with `machines keygen`.
+    Pair {
+        /// The origin's Herdr core id.
+        #[arg(long)]
+        origin: String,
+        /// The pairing key file, mode 0600.
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Remove an origin's pairing key here without that origin, for example
+    /// when its `machines unenroll` cannot reach this machine. Refused while
+    /// this machine holds records of its tasks beyond their close markers.
+    Unpair {
+        /// The origin's Herdr core id.
+        #[arg(long)]
+        origin: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -510,6 +587,10 @@ pub enum TaskCommand {
         /// Task outcome, if known.
         #[arg(long, value_enum)]
         outcome: Option<TaskOutcomeArg>,
+        /// Close a remote task whose host is unreachable, discarding reports it
+        /// still holds; the host's records are removed once it is reachable.
+        #[arg(long)]
+        discard_unread: bool,
     },
 }
 
@@ -586,6 +667,10 @@ pub struct TaskStart {
     /// Explicitly allow starting on a role whose subscription usage is exhausted or not signed in.
     #[arg(long)]
     pub allow_exhausted: bool,
+    /// Enrolled machine to run on. A qualified `--space machine/id` or a
+    /// remote workstream space names it already; rungs 4 and 5 are local only.
+    #[arg(long)]
+    pub on: Option<String>,
 }
 
 #[derive(Debug, Args)]

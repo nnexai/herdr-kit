@@ -382,12 +382,7 @@ const questionItems = (board, entries) => (board?.open_questions || []).filter(q
 });
 function needsYou(board, entries) {
   const questions = questionItems(board,entries), ids = new Set(questions.map(q => q.questionId));
-  const attention = (board?.attention || []).filter(a => {
-    if (a.kind === 'question') return false;
-    if (a.qid && ids.has(a.qid)) return false;
-    return !(a.kind === 'task_question' && questions.some(q =>
-      a.ws && q.ws === a.ws && (!a.task || !q.task || a.task === q.task)));
-  }).map(a => {
+  const attention = (board?.attention || []).filter(a => a.kind !== 'question' && !ids.has(a.qid)).map(a => {
     const ws=(board?.workstreams || []).find(w => w.id===a.ws);
     return {key:`attention:${a.id}`,kind:'attention',text:text(a.text),options:[],title:ws?.title || taskFor(ws,a.task)?.title || 'Coordinator',
       ts_ms:a.since_ms ?? 0,ws:a.ws,task:a.task,source:a};

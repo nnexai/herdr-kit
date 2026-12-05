@@ -5,6 +5,7 @@ use super::{
     ids::{TaskId, WsId},
     journal::{Journal, Locked},
     kinds::{Actor, Check, Kind, ResType, ResourceRef, SessionMode},
+    remote::{self, Host},
     state::{ResourceRec, Retained, State, TaskState, WsState},
 };
 use anyhow::{Context, Result, ensure};
@@ -149,7 +150,9 @@ pub fn check_worktree(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec
     let head = git::rev(path, "HEAD")?;
     let count = git::unreachable_count(repo(rec)?, &head, delivery(state, rec)?)?;
     let mut clear = true;
-    for address in ctx.hc.list(false, None)? {
+    // Another machine's terminal cannot be inside this machine's worktree.
+    let local = ctx.hc.list(false, None)?;
+    for address in local.into_iter().filter(|a| remote::qualifier_of(a).is_none()) {
         if let Some(t) = ctx.hc.get(&address)? {
             if t.live()
                 && (Path::new(&t.cwd).starts_with(path)
@@ -323,6 +326,7 @@ fn reason_name(name: &str) -> &str {
         "session_recorded" => "no_session",
         "nothing_running" => "program_running",
         "tabs_released" => "tabs_open",
+        "remote_launch_settled" => "launch_unresolved",
         "no_terminal_inside" => "terminal_in_worktree",
         _ => name,
     }
@@ -431,6 +435,40 @@ pub fn reconcile_result(
     )?;
     Ok(json!({"task": task_id, "source_task": source_id, "result": result, "terminal": terminal}))
 }
+/// The pinned host of a remote task tab, when it is connected and still the
+/// core the task ran on; `None` for a local tab.
+fn tab_host(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Option<Result<Host>> {
+    remote::qualifier_of(&rec.r.name)?;
+    let task = rec.task.as_ref().and_then(|id| state.tasks.get(id));
+    Some(match task.and_then(|t| t.host.as_ref()) {
+        Some(pinned) => Host::of_task(ctx, pinned),
+        None => Err(anyhow::anyhow!("remote tab {} has no host", rec.r.name)),
+    })
+}
+/// Whether a tab no longer exists. A remote tab is gone only when its
+/// connected, pinned host says the bound agent is missing.
+fn tab_gone(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<bool> {
+    match tab_host(ctx, state, rec) {
+        None => Ok(ctx.hc.get(&rec.r.name)?.is_none()),
+        Some(Ok(host)) => Ok(rec
+            .task
+            .as_ref()
+            .is_some_and(|id| host.verify(id.as_str()).is_ok_and(|v| v.state == "missing"))),
+        Some(Err(_)) => Ok(false),
+    }
+}
+/// Why release never ends a remote delegate's pane.
+const UNFENCED: &str = "Herdr cannot fence Space occupancy; close this pane when done";
+/// The release checks of a tab. A remote delegate's pane is never ended:
+/// ending or parking a Space's last pane makes Herdr close that Space, and
+/// nothing can check its occupancy at the action, so the pane stays with the
+/// person, who closes it.
+fn tab_checks(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<Vec<Check>> {
+    if remote::qualifier_of(&rec.r.name).is_some() {
+        return Ok(vec![check("remote_pane_unfenced", false, Some(UNFENCED.into()))]);
+    }
+    check_tab(ctx, state, rec)
+}
 pub fn release_task_tab(
     ctx: &Ctx,
     j: &Journal,
@@ -445,11 +483,11 @@ pub fn release_task_tab(
         return Ok(Vec::new());
     };
     let _terminal_guard = ctx.terminal_lock(&rec.r.name)?;
-    if ctx.hc.get(&rec.r.name)?.is_none() {
+    if tab_gone(ctx, &state, rec)? {
         released(&mut lock, actor, ctx.now(), rec, Some("gone"))?;
         return Ok(Vec::new());
     }
-    let checks = check_tab(ctx, &state, rec)?;
+    let checks = tab_checks(ctx, &state, rec)?;
     record_checks(&mut lock, actor, ctx.now(), rec, &checks, Mode::Command)?;
     if checks.iter().all(|c| c.ok) {
         drop(lock);
@@ -470,9 +508,9 @@ fn owned_of<'a>(
         .filter(move |r| r.ws.as_ref() == Some(id) && r.r.r#type == typ && r.owned && !r.released)
 }
 /// Whether the resource no longer exists outside the journal.
-fn gone(ctx: &Ctx, rec: &ResourceRec) -> Result<bool> {
+fn gone(ctx: &Ctx, state: &State, rec: &ResourceRec) -> Result<bool> {
     Ok(match rec.r.r#type {
-        ResType::Tab => ctx.hc.get(&rec.r.name)?.is_none(),
+        ResType::Tab => tab_gone(ctx, state, rec)?,
         ResType::Space => ctx.app.ls()?.space(&rec.r.name).is_none(),
         ResType::Worktree => !git::worktree_list(repo(rec)?)?
             .iter()
@@ -489,7 +527,7 @@ fn release_checks(
     sha: Option<&str>,
 ) -> Result<Vec<Check>> {
     Ok(match rec.r.r#type {
-        ResType::Tab => check_tab(ctx, state, rec)?,
+        ResType::Tab => tab_checks(ctx, state, rec)?,
         ResType::Space => check_space(ctx, state, rec, &ctx.app.ls()?)?,
         ResType::Worktree => check_worktree(ctx, state, rec)?,
         ResType::Branch => {
@@ -517,10 +555,27 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             retained: None,
         });
     }
+    // A task whose launch is unresolved can still gain an owned tab: the
+    // workstream is retained until it settled, and the recheck retries.
+    let unsettled = initial
+        .tasks
+        .values()
+        .filter(|t| t.ws == *id && t.launch_unresolved)
+        .filter_map(|t| t.host.as_ref().map(|h| (t, h.machine.as_str())))
+        .map(|(t, machine)| match t.remote_ambiguous {
+            Some(_) => remote::unproven_dispatch(t.id.as_str(), machine),
+            None => format!(
+                "a launch of {} may still create a pane on {machine}; Kit records it once {machine} is reachable",
+                t.id.as_str()
+            ),
+        })
+        .next();
     let mut result = Outcome {
         cleaned: false,
         released: vec![],
-        retained: None,
+        retained: unsettled.map(|detail| {
+            retained(vec![check("remote_launch_settled", false, Some(detail))], ctx.now())
+        }),
     };
     let mut changed = false;
     for typ in [
@@ -547,6 +602,30 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             } else {
                 None
             };
+            // The watcher never waits on a host: a remote tab is released by a
+            // person's command, and a recheck keeps the workstream as retained.
+            if mode == Mode::Recheck
+                && typ == ResType::Tab
+                && remote::qualifier_of(&rec.r.name).is_some()
+            {
+                if result.retained.is_none() {
+                    // A retention the unresolved launch caused says nothing
+                    // of the tab its settlement recorded.
+                    result.retained = Some(
+                        workstream
+                            .retained
+                            .clone()
+                            .filter(|r| r.reason_code != "launch_unresolved")
+                            .unwrap_or_else(|| {
+                                retained(
+                                    vec![check("remote_release_by_command", false, None)],
+                                    ctx.now(),
+                                )
+                            }),
+                    );
+                }
+                continue;
+            }
             // A worktree stays until its owned space is released, and a branch
             // until its worktree is.
             let holder = match typ {
@@ -557,7 +636,7 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             if holder.is_some_and(|holder| owned_of(&state, id, holder).next().is_some()) {
                 continue;
             }
-            if gone(ctx, &rec)? {
+            if gone(ctx, &state, &rec)? {
                 released(&mut lock, actor, ctx.now(), &rec, Some("gone"))?;
                 result.released.push(rec.r.clone());
                 continue;
@@ -581,9 +660,8 @@ pub fn release_ws(ctx: &Ctx, j: &Journal, actor: &Actor, id: &WsId, mode: Mode) 
             match typ {
                 ResType::Tab => {
                     drop(lock);
-                    let result = end_tab(ctx, &rec);
+                    end_tab(ctx, &rec)?;
                     lock = j.lock()?;
-                    result?;
                 }
                 ResType::Space => {
                     if let Err(e) = ctx
@@ -738,6 +816,15 @@ mod tests {
                 person_turns: 0,
                 working_ms: 0,
                 attachments: vec![],
+                host: None,
+                remote_binding: None,
+                remote_seq: 0,
+                host_state: None,
+                remote_ambiguous: None,
+                remote_cleanup: None,
+                launch_unresolved: false,
+                remote_close: None,
+                send_pending: None,
             },
         );
         let rec = ResourceRec {
@@ -753,6 +840,8 @@ mod tests {
                 create_branch: None,
                 space: Some("sp".into()),
                 tab: Some("tb".into()),
+                remote: None,
+                core_id: None,
             },
             ws: Some(id),
             task: Some(tid),
@@ -1081,6 +1170,7 @@ mod tests {
                         via: super::super::kinds::SendVia::Send,
                         terminal: "t1".into(),
                         started: None,
+                        answers_upto: None,
                     },
                 )],
                 (),

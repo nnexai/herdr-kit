@@ -953,7 +953,6 @@ pub fn build_snapshot(
 
     let mut inbox = Vec::new();
     let mut covered_qids = HashSet::new();
-    let mut covered_tasks = HashSet::new();
     let mut covered_terminals = HashSet::new();
 
     if let Some(board) = &board {
@@ -982,9 +981,6 @@ pub fn build_snapshot(
             let terminal = task.and_then(|t| t.terminal.clone());
             if let Some(term) = &terminal {
                 covered_terminals.insert(term.clone());
-            }
-            if let Some(tid) = &q.task {
-                covered_tasks.insert(tid.clone());
             }
             covered_qids.insert(q.qid.clone());
             let title = ws
@@ -1017,13 +1013,6 @@ pub fn build_snapshot(
                 continue;
             }
             if a.qid.as_ref().is_some_and(|id| covered_qids.contains(id)) {
-                continue;
-            }
-            if a.kind == "task_question"
-                && a.task
-                    .as_ref()
-                    .is_some_and(|tid| covered_tasks.contains(tid))
-            {
                 continue;
             }
             let ws = find_ws(board, a.ws.as_deref());

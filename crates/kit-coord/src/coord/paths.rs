@@ -3,6 +3,7 @@ use kit_core::paths::{SymlinkMessage, no_links};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::ids::{TaskId, WsId};
 
@@ -125,6 +126,64 @@ impl CoordPaths {
     pub fn session_dir(&self, name: &str) -> PathBuf {
         self.sessions.join(name)
     }
+    /// The private directory of the coordinator's advisory locks.
+    fn locks_dir(&self) -> Result<PathBuf> {
+        self.ensure()?;
+        let dir = self.dir.join("locks");
+        no_links(&dir, SymlinkMessage::WithPath)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        no_links(&dir, SymlinkMessage::WithPath)?;
+        Ok(dir)
+    }
+    /// The advisory lock `locks/<file>`, shared or exclusive, waiting up to
+    /// ten seconds; still busy then, it is `code`.
+    fn lock(&self, file: &str, exclusive: bool, code: &'static str, what: &str) -> Result<fs::File> {
+        use fs2::FileExt;
+        let path = self.locks_dir()?.join(file);
+        no_links(&path, SymlinkMessage::WithPath)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let locked = if exclusive {
+                FileExt::try_lock_exclusive(&file)
+            } else {
+                FileExt::try_lock_shared(&file)
+            };
+            match locked {
+                Ok(()) => return Ok(file),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => {
+                    return Err(super::error::not_ready(code, format!("{what} is busy: {e}")));
+                }
+            }
+        }
+    }
+    /// The pairing of `name`, a machine on the origin or an origin core id on
+    /// a host: shared while a start or an authenticated host request relies on
+    /// it, exclusive while it is removed. Acquire before the machine map's
+    /// lock, the journal lock or a host task lock.
+    pub fn pairing_lock(&self, name: &str, exclusive: bool) -> Result<fs::File> {
+        self.lock(
+            &format!("pairing-{name}"),
+            exclusive,
+            "pairing_busy",
+            &format!("{name}'s pairing"),
+        )
+    }
+    /// The origin's machine map, held exclusively while it is reloaded,
+    /// changed and saved. Acquire after a pairing lock, before the journal lock.
+    pub fn machines_lock(&self) -> Result<fs::File> {
+        self.lock("machines", true, "lock_busy", "the machine map")
+    }
 }
 
 impl super::Ctx {
@@ -132,14 +191,7 @@ impl super::Ctx {
     pub fn terminal_lock(&self, terminal: &str) -> Result<std::fs::File> {
         use fs2::FileExt;
         use std::fmt::Write;
-        self.paths.ensure()?;
-        let dir = self.paths.dir.join("locks");
-        no_links(&dir, SymlinkMessage::WithPath)?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        no_links(&dir, SymlinkMessage::WithPath)?;
+        let dir = self.paths.locks_dir()?;
         let mut name = String::with_capacity(terminal.len() * 2);
         for byte in terminal.as_bytes() {
             write!(&mut name, "{byte:02x}")?;

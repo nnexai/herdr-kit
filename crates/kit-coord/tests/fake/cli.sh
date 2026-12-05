@@ -10,6 +10,7 @@
 #       NNN.code              optional exit code (default 0)
 #       NNN.err               optional stderr text
 #   <name>/responses/<key>.default.out / .code   used when the queue is empty
+#   <name>/responses/<key>.sh  optional executable run instead, with the argv and stdin
 # <key> is the first argument (`run`, `get`, `ls`, `send`, `events`, ...);
 # for `herdr-app do <command> ...` it is `do.<command>`.
 # A call without any queued or default response prints `{}` and exits 0.
@@ -25,6 +26,7 @@ mkdir -p "$dir/responses"
 key="${1:-none}"
 if [ "$key" = "do" ]; then key="do.${2:-none}"; fi
 queue="$dir/responses/$key"
+if [ -x "$queue.sh" ]; then exec "$queue.sh" "$@"; fi
 next=""
 if [ -d "$queue" ]; then
   next=$(ls "$queue" | grep '\.out$' | sort | head -n 1 || true)

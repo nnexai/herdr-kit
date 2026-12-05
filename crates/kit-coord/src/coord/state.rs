@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::ids::{TaskId, WsId};
 use super::kinds::{
-    AttachmentKind, AttachmentMode, AttentionState, Check, Follows, Outcome, RatingValue, Rejected,
-    ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
+    AttachmentKind, AttachmentMode, AttentionState, Check, Follows, HostRef, Outcome, RatingValue,
+    Rejected, RemoteClose, RemoteStart, ResourceRef, SessionRef, TaskOutcome, Tier, WsOutcome,
 };
 
-pub const FOLD_VERSION: u32 = 10;
+pub const FOLD_VERSION: u32 = 17;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -177,6 +177,36 @@ pub struct Task {
     pub working_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRec>,
+    /// The enrolled machine of a remote task; `None` for a local one.
+    #[serde(default)]
+    pub host: Option<HostRef>,
+    /// The agent the host launched for this task; set once, never cleared.
+    #[serde(default)]
+    pub remote_binding: Option<RemoteStart>,
+    /// The highest host outbox entry already ingested or rejected.
+    #[serde(default)]
+    pub remote_seq: u64,
+    /// The host state of the open reachability episode; `None` while connected.
+    #[serde(default)]
+    pub host_state: Option<String>,
+    /// Why a remote launch could not be proven ours; such a task is never driven.
+    #[serde(default)]
+    pub remote_ambiguous: Option<String>,
+    /// Host records still to be removed once the host is reachable.
+    #[serde(default)]
+    pub remote_cleanup: Option<String>,
+    /// A launch was issued for the task (its host prepared it) and no host
+    /// seal, start or sealed close has settled it yet; a dispatch without
+    /// a record stays unresolved until its host proves the outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_unresolved: bool,
+    /// How the host outbox was settled when the task closed.
+    #[serde(default)]
+    pub remote_close: Option<RemoteClose>,
+    /// A follow-up recorded as pending and not yet confirmed or failed: its
+    /// entry and the terminal its sender locked.
+    #[serde(default)]
+    pub send_pending: Option<(u64, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +239,8 @@ pub struct AttachmentRec {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockedEpisode {
     pub seq: u64,
+    /// The entry that last said what the person is asked.
+    pub revision: u64,
     pub since_ms: u64,
     pub text: String,
     pub outcome: Outcome,
@@ -284,7 +316,20 @@ pub struct Question {
     pub task: Option<TaskId>,
     pub asked_seq: u64,
     pub asked_ms: u64,
+    /// The revision of the task's blocked episode the question was asked about.
+    pub about_revision: Option<u64>,
     pub answered: Option<Answer>,
+}
+impl Question {
+    /// Whether this is an open question of the person about `task`'s blocked
+    /// episode as it reads now, not about an earlier revision of it: only such
+    /// a question is that episode's Board row and action, and silences its
+    /// reminders.
+    pub fn stands_for(&self, task: &TaskId, item: &BlockedEpisode) -> bool {
+        self.answered.is_none()
+            && self.task.as_ref() == Some(task)
+            && self.about_revision == Some(item.revision)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Answer {

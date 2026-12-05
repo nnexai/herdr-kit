@@ -51,7 +51,7 @@ pub fn main_checkout(dir: &Path) -> Result<PathBuf> {
 }
 /// Canonicalized `(git_common_dir, toplevel)` for a git work tree directory.
 /// Rejects bare repositories, `.git` directories, and non-git folders.
-fn worktree_identity(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+pub fn checkout_identity(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let out = checked(
         dir,
         &args(&[
@@ -77,10 +77,10 @@ fn worktree_identity(dir: &Path) -> Result<(PathBuf, PathBuf)> {
 /// True when `dir` is inside a git work tree of `repo` (either `repo`'s main
 /// checkout or one of its registered worktrees), comparing canonicalized paths.
 pub fn same_repo(dir: &Path, repo: &Path) -> bool {
-    let Ok((dir_common, dir_top)) = worktree_identity(dir) else {
+    let Ok((dir_common, dir_top)) = checkout_identity(dir) else {
         return false;
     };
-    let Ok((repo_common, repo_top)) = worktree_identity(repo) else {
+    let Ok((repo_common, repo_top)) = checkout_identity(repo) else {
         return false;
     };
     if dir_common != repo_common {

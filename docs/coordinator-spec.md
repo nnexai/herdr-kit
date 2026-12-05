@@ -18,8 +18,8 @@ Goals:
 - Everything that happens is recorded, readable by the person and by agents.
 - Harness-agnostic; omp is the first supported harness.
 
-Non-goals for the first version: remote machines, several coordinators,
-quota-aware scheduling.
+Non-goals for the first version: several coordinators, quota-aware
+scheduling, and remote machines beyond [remote delegates](#remote-delegates).
 
 ## 2. Concepts
 
@@ -57,6 +57,12 @@ coord/
   config.json             watcher timings and the coordinator role (local)
   roles/<name>.md         this machine's roles and built-in overrides (local)
   extensions.json         this machine's helper commands for the coordinator (local, optional)
+  machines.json           enrolled delegate hosts (origin, local, optional)
+  remote-keys/<machine>.key  pairing keys of enrolled hosts (origin, 0600 in 0700)
+  remote-drain/<task>.lock   serializes a remote task's drains and its close (origin)
+  delegate.json           enrolled origins (delegate host, local, optional)
+  origin-keys/<origin>.key   pairing keys of enrolled origins (delegate host, 0600 in 0700)
+  remote/<origin>/<task>/ a delegate host's prepared brief, dispatch mark, launch record (binding), seal and outbox
 ```
 
 The journal is the only thing written by hand-off points; `state.json` is
@@ -118,7 +124,7 @@ current summary per workstream, so most follow-ups resolve without a scout.
 ### Mechanics *(verified unless noted)*
 
 - Terminals are started with `hc run --bg --no-parent --keep --label herdr.space=<id> --label coord.managed=1 --label coord.task=<id>`.
-  Existing spaces must be uniquely visible and local for placement or cold resume. Live sends use the recorded ownership and Core terminal destination without requiring the desktop. Federated spaces and remote delegate lifecycles are not supported: run a separate coordinator on the destination machine instead. An unavailable or ambiguous space is refused rather than launched locally. Reports, sessions, worktrees, and cleanup remain local to that coordinator.
+  An unqualified space id must name a uniquely visible local space for placement or cold resume. Live sends use the recorded ownership and Core terminal destination without requiring the desktop. A machine-qualified id (`<machine>/<id>`) places a remote delegate on an enrolled machine (see [Remote delegates](#remote-delegates)); any other federated space is refused. An unavailable or ambiguous space is refused rather than launched locally.
   This does not move the person's view, also with a real omp agent. `herdr-app do space.new` and `tab.new` do, and are not used for background work.
 - The CLI calls `hc` with `HC_TERMINAL_ID` unset. Otherwise hc wraps messages in `<hc from="…" reach="hc send … when done or stuck">`, which tells the delegate to report by typing into the sender instead of through `kit-coord report`.
 - The delegate's own shell has `HC_TERMINAL_ID` set to its address, which is what `kit-coord report` uses to identify the caller.
@@ -437,9 +443,14 @@ status count and compact bar icon retain the attention indication.
 
 Attention clear, a non-blocked report, task close, coordinator `task send`,
 or answering a question linked to the episode resolves the open item.
-Progress does not imply resolution. Questions linked to that episode also
-close when a task-state change resolves it. A later blocked episode gets
-its own start time and schedule.
+Progress does not imply resolution. A question answers only the report it
+was asked about: when the delegate reported again before the person
+answered, the task stays blocked with the newer report. Questions linked to
+that episode also close when a task-state change resolves it. A `task send`
+answers only what the journal held when it was sent: a question or blocked
+report recorded after that, even while the follow-up is delivered, stays
+open with the questions asked about it. A later blocked episode gets its own
+start time and schedule.
 
 The first coordinator reminder is due after 600 seconds. Subsequent gaps
 double (1200, 2400, 4800, 9600), capped at 14400 seconds. This starts slowly
@@ -452,8 +463,16 @@ Reminder turns use the normal coordinator terminal lock/readiness checks.
 They do not create a new inbox item or send a push alert to the person.
 
 `ask --task TASK` (or `decide --tier ask --task TASK`) links the explicit
-person-facing question; while it is open, the episode needs no coordinator
-reminder. The task item and its linked question count only once in Needs you.
+person-facing question to the episode as it reads then; while it is open,
+the episode needs no coordinator reminder. The task item and its linked
+question count only once in Needs you, and the item offers that question's
+options and answer. Once the delegate revised what it asks, an older open
+question is shown on its own with its options, the item offers no answer,
+and reminders resume until the person is asked about the new revision.
+Every Needs you view (the CLI board, the coordinator dialog and the Deck)
+merges a task item with a question only through this link, the item's
+`qid`: an unlinked item is shown beside any open question of its task,
+without options or an answer of its own.
 Person attention is a persistent, non-repeating bar indication, not a ping.
 
 
@@ -707,8 +726,360 @@ by a real machine reboot.
 - Everything is rooted in the data dir, so `--data-dir` gives full isolation.
 - Automated tests never touch the person's running window or core.
 
+### Remote delegates
+
+A coordinator (the *origin*) may place a task into an existing Space of
+another Herdr machine that the person added with `hc machine add`. That
+machine runs the same `kit-coord` binary as a *delegate host*, with its own
+data root. It is inert unless an enrolled origin calls it: no coordinator,
+no watcher, no journal of the origin's work, no listener and no link back.
+
+**Trust boundary.** The origin reaches a host only through Herdr's machine
+link, as `hc exec --on <core id> -- <cli> remote serve`, and every request is
+authenticated with a key shared by exactly that origin and that host.
+Nothing else crosses: no network listener, no reverse machine link, no shared
+journal, no copied credentials. The `HC_TERMINAL_ID` refusal
+(`remote_from_terminal`) is defence in depth only: same-UID processes on
+either machine and trusted Herdr administration are the operator's trust
+boundary.
+
+**Identity and routing.** The origin's id is its Herdr core id. Every remote
+Herdr operation (exec, get, send) is addressed by the pinned core id, never
+by the machine name, so Herdr itself refuses it when another core answers
+under that name. The journal keeps the machine's display name and its core
+id; a remote terminal's address is `<core id>/<tN>`. Before any mutation the
+origin requires the machine to be enrolled, `hc machine ls` to show it
+connected with the pinned id, and its key. Anything else is refused or
+treated as unknown, never as gone and never as local.
+
+**Pairing and enrolment.** The person pairs the two machines by hand; no
+remote request creates or replaces a key. Any Herdr peer allowed to `hc exec`
+on the host already acts as the host's user there, so the pairing key, not
+the origin's public core id, is what authorizes an origin:
+
+1. On the origin, `kit-coord machines keygen <file>` writes a new random
+   32-byte key to a new file with mode 0600 (an existing path or a link is
+   refused) and prints only its fingerprint.
+2. The person moves the file to the host themselves, for example with `scp`.
+3. The host operator lists the origin in the host's strict
+   `coord/delegate.json` (name, `cwd_roots`, `roles`) and runs there, as the
+   person, `kit-coord --data-dir <host data dir> remote pair --origin
+   <origin core id> --key-file <file>`. It requires the origin listed and no
+   key yet, and installs `coord/origin-keys/<origin>.key`. A managed
+   delegate cannot run it, and `remote serve` has no such verb.
+4. On the origin, `kit-coord machines enroll <machine> --host-cli <host
+   kit-coord> --host-data-dir <host data dir> --key-file <file>` reads the
+   pinned id from `hc machine ls`, installs `coord/remote-keys/<machine>.key`
+   from the file (refused if present), and proves the pairing with a signed
+   `hello` to the pinned core before it writes the strict
+   `coord/machines.json`. On any failure it removes the key it installed,
+   writes nothing, and names the `remote pair` command the host still needs.
+5. Delete the key file on both machines.
+
+The key and `machines.json` go to the origin's own data root (the global
+`--data-dir`); the host paths must be absolute, without `..`, and are never
+compared with origin paths. Key files are 0600 in 0700 directories, owned
+by the user; another mode or owner, or a link, is refused, never tightened,
+and an existing key is never replaced. A key never appears in argv,
+environment, journal, logs, errors or replies; at most its fingerprint (the
+first 8 hex digits of its SHA-256) does. `kit-coord machines unenroll
+<machine>` needs every task on the machine closed and sends a signed
+`unpair`; the host deletes its key once it holds nothing of the origin's
+tasks but their close markers (`remote_tasks_remain`), then the origin
+gives up host cleanup still pending, deletes its own key and, last, the
+machine's entry. If the host already forgot the key (an earlier unenroll
+lost its reply), or the origin's key is already gone (an interrupted
+unenroll), the unenroll is refused (`remote_unauthenticated`) and the
+error names the two explicit recoveries: `kit-coord machines unenroll
+<machine> --local-only` forgets the machine on the origin without
+contacting it (refused while a task on it is open or has an unresolved
+launch; host cleanup still
+pending is given up and the task's tab released: the pane is the person's),
+and `kit-coord remote unpair --origin <core id>` on
+the host deletes that origin's key there under the same rule as `unpair`,
+also a key file whose content an interrupted write damaged (it must still
+be a regular file, never a link).
+Both are the person's commands. `--local-only` also finishes a machine whose
+entry is already gone but whose key file remains (an interrupted enrol or
+unenrol); the key is removed whatever its content. An ordinary unenroll of
+such a machine, and an enrol of it (`remote_key_exists`), are refused naming
+`--local-only`. Every step of an unenrolment is durable before the next, so
+after any interruption a retry of the same or the named command finishes
+it, and the machine can be paired and enrolled again.
+Unenrolment and placement never interleave:
+an unenrolment holds the machine's pairing lock throughout and checks for
+open tasks once under it, and a start holds it shared from before its
+enrolment check until its launch is recorded (see Launch authority below).
+
+**Who writes credentials and configuration.** Only these commands do:
+`machines enroll` adds the machine to the origin's `machines.json` and
+stores `remote-keys/<machine>.key` (removed again on failure); `machines
+unenroll` removes both. On a host `remote pair` stores
+`origin-keys/<origin>.key`, and the signed `unpair` or `remote unpair`
+removes it; `delegate.json` and the roles are the person's, edited by hand.
+`machines.json` is shared by all machines, so enrolment and unenrolment
+change it only under its own lock, reloading it and changing just their own
+entry: changes for different machines never undo each other. Enrolment, its
+rollback included, holds the machine's pairing lock exclusively like
+unenrolment, so the two never interleave for one name. Locks are always
+taken in this order: a machine's pairing, the machine map, the journal; on a
+host the origin's pairing, a task's lock, the nonce log.
+
+**Pairing generations.** On a host a pairing is its installed key: a re-pair
+with byte-identical key material is the same pairing, any other key a new
+one. Every authenticated request, `unpair` included, acts under the
+origin's pairing lock (shared; exclusive for `unpair`) and only while the
+key its MAC was checked with is still installed; a key removed or replaced
+since is refused (`remote_unauthenticated`). `remote pair` and `remote
+unpair` take the lock exclusively before anything else. So an `unpair`
+waits for a request already acting and then sees what it recorded, and it
+never removes a key the person installed after the `unpair` was
+authenticated. A lock still busy after 10 s is `pairing_busy`.
+
+**Protocol 5.** Standard input carries one header line
+`{v, origin, dest, verb, args, ts_ms, nonce, body_len, body_sha256, mac}`
+and then exactly `body_len` body bytes; the MAC is HMAC-SHA256 over the
+header without it. Before acting the host checks, in order: the header and
+verb, the enrolled origin and its key, the MAC, that `dest` is its own core
+id, a timestamp within 300 s, an unseen nonce (a per-origin log under a
+lock), and the body. Any failure is a generic unsigned
+`remote_unauthenticated` or `remote_wrong_destination` with no effect. Every
+other reply is signed with the same key and names the destination, the verb
+and the request's nonce, which the origin checks. Replies stay under 1 MiB,
+except `blob` chunks of at most 4 MiB. Host state lives in
+`coord/remote/<origin>/<task>/` (0700/0600, atomic writes, one lock per task).
+
+| Verb | Effect |
+|---|---|
+| `hello` | Protocol, revision, host, boot id, core, hc version, allowed roles with their usage from the host's own cache and whether their program is pinned, allowed roots. An origin the host cannot authenticate is not enrolled. |
+| `prepare` | Refuses a sealed task first (`task_sealed`), prepared or not. Checks the role (allowlisted, `omp`), pins its program to an absolute canonical native executable (`remote_program_unpinned` for a templated, relative, missing or script program), and checks the cwd (canonical git checkout under a root). Writes the brief with the host's own CLI and result path and prepares the session. Returns the canonical cwd, the checkout identity (top level and git common dir) and the pinned program. Idempotent for the whole tuple (workstream, role, cwd, checkout, brief digest, space); anything else is `task_exists`. |
+| `launch` | Under the task lock: returns a recorded launch again; refuses a dispatched launch without a record (`launch_ambiguous`), then a sealed task (`task_sealed`). Otherwise marks the task dispatched, runs the prepared agent with local hc, waits up to 10 s for the terminal's own process to become its foreground, requires the pinned program as `/proc/<pid>/exe`, binds it, and writes `launch.json` (the launch record and binding) before replying. Only a refusal before hc is asked to run anything is definite; any later failure, a dispatched launch without a record, and a terminal for the task without a record are `launch_ambiguous`: nothing is ended or bound. |
+| `status` | Under the task lock: the launch record (as `seal` returns it), whether a launch was dispatched and what is proven of it (as `seal` returns it), and the seal. It changes nothing but recording a dispatch's pane the first time it sees it, and checks neither role nor cwd, so what the host recorded is readable whatever it would admit now. |
+| `verify` | `bound`, `replaced`, `finished` or `missing`, with the incarnation now and the terminal as the host's hc reports it. The program is not checked again: OMP may update itself. |
+| `session` | The harness session id found in the task's session directory. |
+| `drain`, `blob`, `ack` | Outbox entries (metadata), their result and attachment bytes in chunks, and their removal once journaled. A blob that is missing, not a regular file, or reached through a symlink is `blob_unavailable`; it is never read through a link. |
+| `seal` | Accepts no more filings, preparations or launches for the task (`task_sealed`), also one never prepared. The seal is permanent. Returns the last entry it published or the origin acknowledged (a number an interrupted filing reserved but never published does not count), the launch record when the agent was launched, whether a launch was dispatched, and `dispatch` with `pane`: what the host can prove of that launch (`none`, `recorded`, `pane` with the terminal a dispatch without a record created, `ended`, or `unsettled`; see Unresolved launches). The launch record is read under the task lock, which a launch holds from its dispatch mark to its record, so it is final once sealed. |
+| `forget` | Seals the task if it is not sealed yet, then removes everything of it but the seal once its outbox is empty (or, closed without reading, discarded), the outcome of a dispatched launch is proven (`dispatch_unsettled` otherwise), and no terminal on the host labelled for this origin and task still runs: the bound agent, one a Herdr restart revived or replaced, or one never bound (`terminal_live` otherwise). Once accepted, the seal records the removal before anything is removed, so a retry of an interrupted `forget` needs only that no such terminal runs; a retry that finds the removal already recorded first makes that seal durable again, so nothing is removed before the record is on disk. The seal stays as the task's tombstone: task ids are never reused per origin, and a tombstone is a few bytes that stays until the person deletes the origin's directory after unpairing. |
+| `unpair` | Deletes the origin's key once no task of it holds more than its tombstone; tombstones stay, so a later pairing of the same origin still honours them. The origin then forgets the machine. |
+
+A remote agent's *incarnation* is its local terminal, pid, terminal creation
+time, process start time and host boot id. Creation time and labels survive a
+host restart that revives the terminal; the start time and boot id do not.
+The origin journals the incarnation the host launched with `task.started` as
+the task's immutable binding; no loss or close clears it. Every send and
+report ingestion requires an exact match; a mismatch retains the task with a
+finding and nothing is sent.
+
+**Placement.** `task start --rung 3 --space <machine>/<id>`, or rung 2 into a
+remote workstream space. Rung 2 reuses that Space only while it is the one
+adopted: the machine is still pinned to the core the Space was adopted on,
+the app shows the Space under that machine, and its folder is the recorded
+one; otherwise it is refused before any host call (`remote_space_changed`)
+and the task is placed explicitly with rung 3. The order is: pin, `hello`,
+the usage gate (the host's own usage, same rules and `--allow-exhausted`),
+then journal `task.placed` with `host` and `usage`, `res.adopted` for the
+Space (with the core it was adopted on) and the
+tab intent carrying the original placement (machine, core id, Space, cwd,
+role, brief digest) before any host call that acts. Then `prepare` and
+`task.remote_prepared` (canonical cwd, checkout, pinned program), `launch`,
+and `res.created` with `task.started` in one append; the tab intent is
+retired only by that start, by `task.remote_ambiguous` or by the task's
+close. Finally the tab is renamed only when it holds
+exactly this terminal, and the session is recorded. Any failure keeps the
+intent, and a refusal alone decides nothing: the starter or the watcher
+seals the host. A seal reply with a launch records that agent as the task's;
+one with a dispatched launch but no record keeps the start ambiguous
+(`task.remote_ambiguous`, refused as `launch_ambiguous`); only one with
+neither closes the task as never launched. If the
+seal cannot be made, the intent stays and the start is finished or closed
+once the host is reachable. The watcher finishes an intent by first asking
+the host's `status`: a recorded launch is the task's start, whatever role or
+folder the host would admit now, and a launch dispatched without a record
+is ambiguous. Only then does it repeat the idempotent `prepare` and `launch`
+from the recorded placement only, never from the workstream's current
+folder, and record the original incarnation. A request that could not be
+sent proves nothing and keeps the intent. When a
+host restart revived it as another process first, the original is still
+recorded and the task goes dormant (`replaced_after_restart`): what it filed
+arrives, and the replacement is never sent to or ended. A launch that may
+have started an agent the host cannot prove ours is `task.remote_ambiguous`.
+Such a task is retained, never sent to, never ended, and shown to the person.
+
+**Reports.** On the host, `kit-coord report` and `note` from the bound agent
+write the next numbered outbox entry atomically and set the terminal label
+`coord.outbox=<seq>` as a wake hint. Encoded caps keep every accepted entry
+within one origin journal line: a summary up to 8 KiB and a note up to
+16 KiB (`summary_too_large`), attachment labels and sources up to 1 KiB and
+the whole entry up to 32 KiB (`entry_too_large`). The task's designated
+result file is accepted when it is a regular file owned by the host user,
+with a single link, reached without a symlink from the coord directory
+down; any other result and every attachment passes the protected-path
+barrier. The result is capped at 1 MiB. Each file is validated and copied
+through one opened descriptor that never follows a final symlink, so a file
+replaced during filing is either refused or copied as the validated
+original. Results, attachments and metadata share a 50 MiB budget per task
+(`outbox_full`; an attachment that does not fit becomes a truthful
+reference).
+
+The origin ingests on the hint and on every reconcile, under a per-task drain
+lock: it checks each blob's size and digest and the entry against the
+task's binding, writes the result, stages attachments with the usual caps,
+and journals the report as the task with `remote:{machine,core_id,seq}`
+before acknowledging. A report filed before the agent was lost is still
+shown, once; the task stays dormant. A problem that can never go away (an
+invalid shape, an unknown kind, another incarnation, an entry no reply or
+journal line can carry, or one whose metadata is unreadable) becomes one
+`task.remote_rejected` that advances the ingested sequence and is
+acknowledged, so later entries still arrive. A result that fails its checks,
+or that the host no longer has (`blob_unavailable`), is dropped with a
+`remote_result_rejected` finding; such a staged attachment becomes a
+reference with reason `transfer_failed: <why>` and a
+`remote_attachment_rejected` finding; the report itself is kept and
+acknowledged. An unreachable host, a timeout or a truncated reply
+acknowledges nothing. An acknowledgement renames each entry out of the
+published outbox under the task lock before deleting it, so an interrupted
+one leaves nothing later drains list. A staged copy reads, previews and
+opens through Kit's artifacts like a local file; a reference on the host is
+refused and its source is shown as text, never as a local path.
+
+**Unknown is not gone.** The watcher never calls a host from its loop: each
+pinned core has a worker thread with a bounded queue that observes remote
+agents through `verify`, drains outboxes, recovers launches, retries host
+cleanup and looks up sessions; the loop only consumes results. A host that
+cannot be read, or answers oddly, is unknown. Only an authenticated `verify`
+on a connected, pinned host says an agent is missing, finished or replaced,
+and the task goes dormant only after a drain that started after that
+observation completed. While a host is unreachable or reports another core,
+one `task.host` entry per episode shows it on the board. Nudges wait while a
+drain is pending or running, or while the outbox hint is ahead of the
+journal, and are re-evaluated after the host confirms the agent. A later
+generic blocked report does not replace an open question on the board.
+
+**Sends.** A follow-up to a remote task records `task.send_pending`, has the
+host confirm the original agent, and records `task.sent` only once `hc send`
+succeeded. A certain failure is `task.send_failed`; an outcome that may or
+may not have reached the agent is `task.send_unconfirmed` with attention.
+Neither closes a question or blocked episode. `task.sent` closes only what
+`task.send_pending` answered, so a question the agent files or the person
+asks meanwhile stays open. A send whose command ended without recording an
+outcome is found by the watcher once the terminal lock the sender held is
+free; it becomes `task.send_unconfirmed` with attention and is never sent
+again.
+
+**Close.** Closing a remote task takes the drain lock and seals the host,
+which fences any start still in flight for good: a later `prepare` or
+`launch` is refused. `task.closed` retires the task's launch intent, so
+nothing is recovered or launched for a closed task, and a starter still in
+flight records nothing more. When the seal returns a launch
+the origin has not recorded yet, close records that agent as the task's
+first, so it is owned and released like any other; when it shows a launch
+dispatched without a record, close journals `task.remote_ambiguous` right
+before its `task.closed`. It then drains everything
+the host published (gaps an interrupted filing left are skipped) and only
+then journals `task.closed` with `remote.final_seq`; an ordinary close
+succeeds only when everything through that sequence arrived. A starter that
+finishes after the close appends nothing. An unreachable host is refused
+(`remote_unreachable`) unless the person passes `--discard-unread`. Every
+remote close, ordinary or discarding, leaves `remote_cleanup` pending in the
+journal: the watcher retries the host's `forget` until no terminal of the
+task runs there any more (the agent exited, or the person closed the pane;
+an agent a Herdr restart revived counts as running), then releases the tab
+and only after that records the cleanup, so an interrupted cleanup is
+retried and the retry records only what is missing. The host keeps the
+task's seal as its tombstone, and `forget` on it succeeds again unchanged.
+Before removing anything, `forget` records in the seal that it accepted the
+removal, so a `forget` interrupted halfway is finished by the next retry on
+the same boot once no pane of the task runs, whatever it had removed. A
+retry that finds the removal already recorded first makes that seal durable
+again, so nothing is removed before the record is on disk.
+
+**Launch authority.** Only a holder of a machine's launch authority makes a
+host call that can prepare or launch an agent, or records what a launch
+produced: the machine's pairing lock held shared while the machine is still
+enrolled under the same core id with the key the call is signed with. A
+start holds it from before its enrolment check until its launch is recorded
+(or the start settled otherwise); the watcher's recovery of an interrupted
+start holds it for the whole recovery and gives up when the machine was
+unenrolled or re-paired (`remote_not_enrolled`). Unenrolment and a close
+that cannot seal the host (`--discard-unread` while it is unreachable)
+revoke it by taking the lock exclusively: such a close waits for a start or
+recovery on that machine still in flight, and is `pairing_busy` ("a start
+on <machine> is in flight") if that takes longer than 10 s. A connected
+close needs no lock: its seal is the fence. Once an unsealed close or an
+unenrolment returned, nothing on the origin launches that task any more:
+every earlier holder has finished, later starts fail the enrolment check,
+and recovery finds the intent retired or the machine gone. A launch request
+already on its way to the host when its start was interrupted is not
+fenced by that: it can still run until the host is reachable and sealed,
+and it is then owned and shown (see Unresolved launches). Panes and
+records that already exist stay as described; nothing ends a remote pane.
+
+**Unresolved launches.** Once the host has prepared a task, its launch may
+be on its way, and the task shows `launch unresolved` until something the
+host decided settles it: the recorded start, a close that sealed the host
+and showed no dispatch, or the seal the watcher makes when it cleans up
+after a close. A close that could not seal (`--discard-unread` while
+unreachable) still retires the task and reports `launch_unresolved` in its
+reply. A dispatch the host marked only proves that no second launch can
+dispatch: the host's native `hc run`, or the command it already handed to
+the Herdr core, may still create the pane. Its outcome is settled only by
+evidence on the host: the launch record; a terminal there labelled for
+this origin and task, live or finished (the native run creates exactly
+one, named after the task; the host records it the first time it sees it,
+so removing the finished pane later changes nothing); a seal showing no
+dispatch; or a host restart since the dispatch with no such terminal
+(Herdr restores only terminals it had already created). An empty listing
+at one instant, a transport timeout or a seal alone proves nothing. Until
+then the task is also `launch ambiguous`, the Board shows `launch
+dispatched without proof: kept until its pane appears or the host
+restarts`, the host keeps its records (`forget` is refused
+`dispatch_unsettled`, so the host is not unpaired either), and every
+watcher pass seals again. Once the host proves the outcome, a launch that
+ran or the pane the dispatch created is recorded as the task's tab
+(`task.launch_settled` names its pane), which stays until the person ends
+the pane; a host restarted since the dispatch without such a pane, or no
+dispatch at all, means nothing ever starts for it. Unenrolment, also with
+`--local-only`, is refused (`launch_unresolved`) while a task on the
+machine has an unresolved launch, because the enrolment is the only way
+left to seal it. The person reconnects the machine and either waits for
+the pane (Kit records it; they end it when done) or restarts the host,
+then retries.
+
+**Release.** Release never ends a remote delegate's pane. Ending or parking
+the last pane of a Space makes Herdr close that Space, Herdr has no
+conditional layout operation, and the origin's core does not know the app's
+layout, so whether the pane is the last one cannot be checked at the action.
+All remote panes sit in the person's own Spaces, so the tab is retained with
+the failed check `remote_pane_unfenced` ("Herdr cannot fence Space
+occupancy; close this pane when done"), and workstream release reports it as
+retained. The host's records are removed by the cleanup that the task's
+close scheduled. Remote
+release never closes a tab or a Space, and reconcile never renames a remote
+tab. The watcher's own rechecks never call a host for a remote tab. A
+workstream is not cleaned while a task of it has an unresolved launch,
+which can still add an owned tab: release still releases what it can, then
+retains the workstream (`launch_unresolved`, with the failed check
+`remote_launch_settled` naming the task and machine) and reports it as
+not cleaned; the Board shows it, and the watcher's recheck cleans it once
+the launch settled and every owned tab is released.
+
+**Scope of v1.** Rung 3 into existing Spaces and rung 2 after it, with `omp`
+roles only; `task start --on <machine>` states the intended machine and must
+agree with the space. Refused before any journal change: rungs 4 and 5
+(`remote_rung_unsupported`), continuing a running remote agent as a new task
+(`remote_handover_unsupported`; follow-ups use `task send`), other harnesses
+(`remote_harness_unsupported`), cold resume (`remote_resume_unsupported`),
+an unpinnable program (`remote_program_unpinned`), an unreachable host
+(`remote_unreachable`), a pin or core mismatch (`remote_identity_mismatch`),
+another protocol (`remote_version_unsupported`), an unenrolled machine
+(`remote_not_enrolled`), a role the host does not allow
+(`remote_role_not_allowed`) and a folder outside its roots
+(`remote_cwd_not_allowed`). Remote worktrees, folders and new spaces are out
+of scope.
+
 ## 13. Known limits
 
 - Copilot's status reporting was missing in one of several runs; the person regards this as a known Copilot bug. A copilot task can then look permanently unstarted.
 - Private core restart was verified; real machine reboot remains unobserved.
 - Automated tests cover `agy`, `claude`, `codex` and `copilot` role parsing, flag expansion, session discovery, readiness/steering refusals and resume command generation against fake `hc`/`herdr-app` fixtures. Live end-to-end probes of `agy --conversation <id> -i <msg>` cold resume, `agy` workspace-trust inheritance in new worktrees, and mid-turn steering on `agy`/`claude` remain unverified (hence mid-turn steering is disabled for non-OMP harnesses and fails explicitly with `steering_unsupported`).
+- Remote delegates are covered by an in-process two-host simulation (the host's real signed verbs behind a fake `hc exec` addressed by core id); the two-machine run is the acceptance test. The simulation assumes `herdr-app ls` lists a remote Space, its tabs and terminals under machine-name ids (`<machine>/<id>`), that `hc get <core id>/<tN>` answers for that terminal, and reads `hc machine ls --json` as a list of `{name,id,state}`, bare or under `machines`.

@@ -15,6 +15,13 @@ pub struct Facts {
     pub initialized: bool,
     pub entries: Vec<Entry>,
     pub working_since: BTreeMap<String, u64>,
+    /// The machines' reachability read together with `terms`; `None` while
+    /// unknown, when nothing is concluded about remote tasks.
+    pub reach: Option<super::remote::Reach>,
+    /// What each remote task's authenticated host last said about its agent.
+    pub remote: BTreeMap<TaskId, super::remote_worker::Observed>,
+    /// Remote tasks whose outbox drain or observation is queued or running.
+    pub remote_busy: std::collections::BTreeSet<TaskId>,
 }
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -154,6 +161,10 @@ impl<'a> Eval<'a> {
         if t.state == TaskState::Closed {
             return;
         }
+        if t.host.is_some() {
+            self.remote_task(t);
+            return;
+        }
         let Some(address) = t.terminal.as_deref() else {
             return;
         };
@@ -171,6 +182,134 @@ impl<'a> Eval<'a> {
             return;
         }
         self.silence(t, address, term);
+    }
+    /// A remote task is driven only by what its connected, pinned host said
+    /// with authentication. Unknown is never taken as gone, a loss is
+    /// concluded only after everything the agent filed was drained, and a
+    /// delegate is never nudged while its outbox work is unresolved.
+    fn remote_task(&mut self, t: &Task) {
+        use super::remote_worker::View;
+        let Some(binding) = &t.remote_binding else {
+            return;
+        };
+        if t.remote_ambiguous.is_some() || !self.host_trusted(t) {
+            return;
+        }
+        let Some(observed) = self.facts.remote.get(&t.id) else {
+            return;
+        };
+        match &observed.view {
+            View::Unknown | View::Lost { drained: false, .. } => {}
+            View::Lost {
+                replaced,
+                missing,
+                drained: true,
+            } => {
+                if matches!(
+                    t.state,
+                    TaskState::Placed | TaskState::Running | TaskState::Reported
+                ) {
+                    append(
+                        &mut self.out,
+                        Some(&t.id),
+                        Kind::TaskDormant {
+                            reason: if *replaced {
+                                "replaced_after_restart"
+                            } else if *missing {
+                                "terminal_missing"
+                            } else {
+                                "terminal_finished"
+                            }
+                            .into(),
+                        },
+                    );
+                }
+                let address =
+                    super::remote::qualified(&binding.core_id, &binding.incarnation.terminal);
+                if *missing
+                    && self.state.resources.iter().any(|r| {
+                        r.owned
+                            && !r.released
+                            && r.r.r#type == super::kinds::ResType::Tab
+                            && r.r.name == address
+                    })
+                {
+                    append(
+                        &mut self.out,
+                        Some(&t.id),
+                        Kind::ResReleased {
+                            r#type: super::kinds::ResType::Tab,
+                            name: address,
+                            note: Some(format!("gone on {}", binding.core_id)),
+                        },
+                    );
+                }
+            }
+            View::Live(_) => {
+                let Some(address) = t.terminal.as_deref() else {
+                    return;
+                };
+                let Some(term) = self.facts.terms.get(address) else {
+                    return;
+                };
+                self.turn(Some(&t.id), address, term);
+                if t.state != TaskState::Running {
+                    return;
+                }
+                let attention = self.attention(t, term);
+                if t.blocked.is_some() || attention == Some(AttentionState::Blocked) {
+                    return;
+                }
+                let outbox_ahead = term
+                    .label("coord.outbox")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|seq| seq > t.remote_seq);
+                if outbox_ahead
+                    || t.send_pending.is_some()
+                    || self.facts.remote_busy.contains(&t.id)
+                {
+                    return;
+                }
+                self.silence(t, address, term);
+            }
+        }
+    }
+    /// Whether the facts about a remote task's host can be trusted now: it
+    /// is connected and reports its pinned core. A change is recorded once
+    /// per episode. An unreachable or unknown host is never taken as gone.
+    fn host_trusted(&mut self, t: &Task) -> bool {
+        let Some(host) = &t.host else {
+            return true;
+        };
+        let Some(reach) = &self.facts.reach else {
+            return false;
+        };
+        let state = reach.state(&host.machine, &host.core_id);
+        if state != t.host_state.as_deref().unwrap_or("connected") {
+            let summary = match state {
+                "connected" => format!("Host {} is connected again", host.machine),
+                "identity_mismatch" => format!(
+                    "Host {} does not report its pinned core; {} is retained, nothing is sent or ended",
+                    host.machine,
+                    t.id.as_str()
+                ),
+                _ => format!(
+                    "Host {} is unreachable; {} is retained until it reconnects",
+                    host.machine,
+                    t.id.as_str()
+                ),
+            };
+            append(
+                &mut self.out,
+                Some(&t.id),
+                Kind::TaskHost {
+                    machine: host.machine.clone(),
+                    state: state.into(),
+                    summary,
+                },
+            );
+        }
+        state == "connected"
     }
     /// A task that should have a live terminal of its own but has none goes
     /// dormant. Returns whether that is the case.
@@ -395,7 +534,8 @@ impl<'a> Eval<'a> {
     }
     /// The blocked delegate whose reminder is due and was reminded longest ago.
     /// The interval doubles with every reminder up to the cap, and no reminder
-    /// is due while the person has an open question about the episode.
+    /// is due while the person has an open question about the episode as it
+    /// reads now.
     fn due_reminder(&self) -> Option<(&'a Task, &'a BlockedEpisode)> {
         let (state, cfg) = (self.state, self.cfg);
         state
@@ -403,11 +543,7 @@ impl<'a> Eval<'a> {
             .values()
             .filter_map(|t| {
                 let item = t.blocked.as_ref()?;
-                let waiting_on_person = state.questions.values().any(|q| {
-                    q.answered.is_none()
-                        && q.task.as_ref() == Some(&t.id)
-                        && q.asked_seq >= item.seq
-                });
+                let waiting_on_person = state.questions.values().any(|q| q.stands_for(&t.id, item));
                 let interval = cfg
                     .blocked_reminder_secs
                     .max(1)
@@ -485,6 +621,8 @@ mod tests {
                     follows: None,
                     role_hash: String::new(),
                     brief_bytes: 0,
+                    host: None,
+                    usage: None,
                 },
             ),
             (
@@ -500,6 +638,7 @@ mod tests {
                     created_ms: 0,
                     session: None,
                     resumed: false,
+                    remote: None,
                 },
             ),
         ];
@@ -562,6 +701,7 @@ mod tests {
                         Kind::TaskProgress {
                             summary: "progress".into(),
                             attachments: vec![],
+                            remote: None,
                         },
                     ),
                 ],
@@ -605,12 +745,14 @@ mod tests {
             via: SendVia::Send,
             terminal: "t1".into(),
             started: Some(true),
+            answers_upto: None,
         });
         append(Kind::TaskSent {
             message: "/tmp/second".into(),
             via: SendVia::Send,
             terminal: "t1".into(),
             started: Some(true),
+            answers_upto: None,
         });
         append(Kind::NudgeSent {
             target: NudgeTarget::Task,

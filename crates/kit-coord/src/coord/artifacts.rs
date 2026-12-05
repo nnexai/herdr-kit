@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
@@ -125,7 +125,7 @@ pub fn sanitize_filename(name: &str) -> String {
     clean
 }
 
-fn lexically_normalize(path: &Path) -> Result<PathBuf> {
+pub(super) fn lexically_normalize(path: &Path) -> Result<PathBuf> {
     let raw = path.to_string_lossy();
     ensure!(!raw.is_empty(), "attachment path is empty");
     ensure!(!raw.contains('\0'), "attachment path contains NUL");
@@ -168,6 +168,11 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
             return true;
         }
     }
+    let keys = [
+        coord_paths.dir.join("origin-keys"),
+        coord_paths.dir.join("remote-keys"),
+        coord_paths.dir.join("remote"),
+    ];
     for managed in [
         &coord_paths.sessions,
         &coord_paths.journal,
@@ -175,7 +180,10 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
         &coord_paths.lock,
         &coord_paths.up_lock,
         &coord_paths.watcher_lock,
-    ] {
+    ]
+    .into_iter()
+    .chain(&keys)
+    {
         if path == managed || path.starts_with(managed) {
             return true;
         }
@@ -229,14 +237,75 @@ fn is_sensitive_path(path: &Path, coord_paths: &CoordPaths) -> bool {
     s.contains("/.ssh/") || s.contains("/.gnupg/") || s.contains("/.aws/")
 }
 
-struct ValidatedLocal {
-    normalized: PathBuf,
-    canonical_file: PathBuf,
-    label: String,
-    bytes: u64,
+/// A local file that passed the attachment barrier, opened once: `file` is
+/// the very object every check below was made on or bound to.
+pub(super) struct ValidatedLocal {
+    pub file: File,
+    pub canonical_file: PathBuf,
+    pub label: String,
+    pub bytes: u64,
 }
 
-fn validate_local_regular_file(raw: &Path, coord_paths: &CoordPaths) -> Result<ValidatedLocal> {
+/// Open `path` read-only as one bounded regular-file descriptor.
+///
+/// The final component is never followed (`O_NOFOLLOW`: a symlink there is
+/// refused, not resolved), and `O_NONBLOCK | O_NOCTTY` keep a FIFO or device
+/// swapped in from blocking the open or becoming the controlling terminal.
+/// The opened object must be a regular file, so reading it never blocks.
+/// Callers bind every further check to this descriptor through its returned
+/// metadata (`(dev, ino)`, owner, link count, size) and copy from it, never
+/// from the path again. A missing file is `attachment_not_found`; a symlink
+/// or any other non-regular object is `unsafe_attachment_path`.
+pub(super) fn open_regular(path: &Path, what: &str) -> Result<(File, fs::Metadata)> {
+    use rustix::fs::OFlags;
+    use rustix::io::Errno;
+    let not_regular = || {
+        error::refused(
+            "unsafe_attachment_path",
+            format!(
+                "refusing {what} that is not a regular file: {}",
+                path.display()
+            ),
+        )
+    };
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(error::refused(
+                "attachment_not_found",
+                format!("{what} not found: {}", path.display()),
+            ));
+        }
+        // A symlink (ELOOP) or a socket (ENXIO) in place of a file.
+        Err(e) if matches!(Errno::from_io_error(&e), Some(Errno::LOOP | Errno::NXIO)) => {
+            return Err(not_regular());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(not_regular());
+    }
+    Ok((file, meta))
+}
+
+/// Whether two metadata describe the same filesystem object.
+pub(super) fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+/// The path-only half of the attachment barrier, made before any open: the
+/// lexical protected-path check and a `symlink_metadata` pre-filter that
+/// refuses missing files, symlinks (a link into protected state as
+/// `unsafe_attachment_path`) and anything but a regular file, so devices and
+/// FIFOs are normally never opened. Returns the normalized path and what
+/// the pre-filter saw.
+fn prefilter_local(raw: &Path, coord_paths: &CoordPaths) -> Result<(PathBuf, fs::Metadata)> {
     let normalized = lexically_normalize(raw)?;
     if is_sensitive_path(&normalized, coord_paths) {
         return Err(error::refused(
@@ -255,6 +324,14 @@ fn validate_local_regular_file(raw: &Path, coord_paths: &CoordPaths) -> Result<V
         }
     })?;
     if meta.file_type().is_symlink() {
+        // A link into protected state is refused as what it points at.
+        if fs::canonicalize(&normalized).is_ok_and(|target| is_sensitive_path(&target, coord_paths))
+        {
+            return Err(error::refused(
+                "unsafe_attachment_path",
+                format!("refusing link to a sensitive path: {}", raw.display()),
+            ));
+        }
         return Err(error::refused(
             "symlink_attachment",
             format!("refusing symlink attachment: {}", raw.display()),
@@ -266,30 +343,90 @@ fn validate_local_regular_file(raw: &Path, coord_paths: &CoordPaths) -> Result<V
             format!("attachment must be a regular file: {}", raw.display()),
         ));
     }
+    Ok((normalized, meta))
+}
+
+/// The canonical path (canonical parent plus name) of `normalized` and its
+/// label, refused when that path is protected.
+fn canonical_unprotected(
+    raw: &Path,
+    normalized: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<(PathBuf, String)> {
     let parent = normalized
         .parent()
         .context("attachment path has no parent")?;
     let file_name = normalized
         .file_name()
         .context("attachment path has no file name")?;
-    let canon_parent = fs::canonicalize(parent)?;
-    let canonical_file = canon_parent.join(file_name);
+    let canonical_file = fs::canonicalize(parent)?.join(file_name);
     if is_sensitive_path(&canonical_file, coord_paths) {
         return Err(error::refused(
             "unsafe_attachment_path",
             format!("refusing sensitive attachment path: {}", raw.display()),
         ));
     }
-    let label = file_name.to_string_lossy().into_owned();
+    Ok((canonical_file, file_name.to_string_lossy().into_owned()))
+}
+
+/// A `--attach-ref` reference, checked by path only: the pre-open filter and
+/// a canonical path outside protected state. A reference is never copied,
+/// so the file is not opened and one the caller cannot read is still
+/// recorded. Returns the canonical path, label and size.
+fn validate_local_reference(
+    raw: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<(PathBuf, String, u64)> {
+    let (normalized, meta) = prefilter_local(raw, coord_paths)?;
+    let (canonical_file, label) = canonical_unprotected(raw, &normalized, coord_paths)?;
+    Ok((canonical_file, label, meta.len()))
+}
+
+/// The attachment barrier for a file that is copied (`--attach`, a
+/// non-designated `--result`): a regular file outside protected state,
+/// opened once through [`open_regular`] and returned open.
+///
+/// The final component is never followed. The pre-open filter keeps
+/// symlinks, devices and FIFOs from normally being opened at all; the opened
+/// descriptor must be the object it saw, and after the open it must still be
+/// reachable, as that same `(dev, ino)` and not as a symlink, at a canonical
+/// path outside protected state. Anything that changed in between is refused
+/// as `unsafe_attachment_path`, so what gets copied is what was checked.
+///
+/// Limit: a hard link to a protected file placed at an ordinary path is not
+/// detected; that is inside the same-user operator trust boundary.
+pub(super) fn validate_local_regular_file(
+    raw: &Path,
+    coord_paths: &CoordPaths,
+) -> Result<ValidatedLocal> {
+    let (normalized, meta) = prefilter_local(raw, coord_paths)?;
+    let changed = || {
+        error::refused(
+            "unsafe_attachment_path",
+            format!(
+                "refusing attachment that changed while it was checked: {}",
+                raw.display()
+            ),
+        )
+    };
+    let (file, opened) = open_regular(&normalized, "attachment")?;
+    if !same_object(&opened, &meta) {
+        return Err(changed());
+    }
+    let (canonical_file, label) = canonical_unprotected(raw, &normalized, coord_paths)?;
+    match fs::symlink_metadata(&canonical_file) {
+        Ok(now) if now.file_type().is_file() && same_object(&now, &opened) => {}
+        _ => return Err(changed()),
+    }
     Ok(ValidatedLocal {
-        normalized,
+        file,
         canonical_file,
         label,
-        bytes: meta.len(),
+        bytes: opened.len(),
     })
 }
 
-fn dir_bytes(root: &Path) -> u64 {
+pub(super) fn dir_bytes(root: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(root) else {
         return 0;
     };
@@ -311,7 +448,7 @@ fn dir_bytes(root: &Path) -> u64 {
     total
 }
 
-fn ensure_dir_private(path: &Path) -> Result<()> {
+pub(super) fn ensure_dir_private(path: &Path) -> Result<()> {
     no_links(path, SymlinkMessage::WithPath)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -385,131 +522,24 @@ pub fn stage_for_report(
         }
 
         let valid = validate_local_regular_file(raw, paths)?;
-        let kind = classify_kind(&valid.label);
-        let source_display = valid.canonical_file.to_string_lossy().into_owned();
-
-        if valid.bytes > MAX_STAGE_FILE_BYTES {
-            out.warnings.push(format!(
-                "{} exceeds 10 MiB stage limit ({} bytes); recorded as reference only",
-                valid.label, valid.bytes
-            ));
-            out.attachments.push(AttachmentRef {
-                id,
+        let source = valid.canonical_file.to_string_lossy().into_owned();
+        let (attachment, warning) = stage_one(
+            paths,
+            ws,
+            task,
+            idx - 1,
+            Source {
                 label: valid.label,
-                kind,
-                mode: AttachmentMode::Ref,
-                stored_path: None,
-                source_path: source_display,
-                bytes: Some(valid.bytes),
-                sha256_12: None,
-                reason: Some("exceeds_stage_limit".into()),
+                file: valid.file,
+                display: source,
+                bytes: valid.bytes,
                 machine: None,
-            });
-            continue;
-        }
-        if ws_used.saturating_add(valid.bytes) > MAX_STAGE_WS_BYTES
-            || total_used.saturating_add(valid.bytes) > MAX_STAGE_TOTAL_BYTES
-        {
-            out.warnings.push(format!(
-                "{} exceeds staging storage budget; recorded as reference only",
-                valid.label
-            ));
-            out.attachments.push(AttachmentRef {
-                id,
-                label: valid.label,
-                kind,
-                mode: AttachmentMode::Ref,
-                stored_path: None,
-                source_path: source_display,
-                bytes: Some(valid.bytes),
-                sha256_12: None,
-                reason: Some("budget_exceeded".into()),
-                machine: None,
-            });
-            continue;
-        }
-
-        let task_dir = paths.artifacts_task(ws, task);
-        ensure_dir_private(&paths.artifacts)?;
-        ensure_dir_private(&paths.artifacts_ws(ws))?;
-        ensure_dir_private(&task_dir)?;
-
-        let clean = sanitize_filename(&valid.label);
-        let file_name = format!("a{}-{clean}", idx - 1);
-        let target = task_dir.join(&file_name);
-        no_links(&target, SymlinkMessage::WithPath)?;
-
-        let mut src = File::open(&valid.normalized)?;
-        // Verify fd is still a regular file and copy bounded bytes while hashing.
-        ensure!(
-            src.metadata()?.file_type().is_file(),
-            "attachment source is not a regular file"
-        );
-        let mut tmp = tempfile::NamedTempFile::new_in(&task_dir)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 32 * 1024];
-        let mut copied = 0u64;
-        let mut overflowed = false;
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            copied = copied.saturating_add(n as u64);
-            if copied > MAX_STAGE_FILE_BYTES
-                || ws_used.saturating_add(copied) > MAX_STAGE_WS_BYTES
-                || total_used.saturating_add(copied) > MAX_STAGE_TOTAL_BYTES
-            {
-                overflowed = true;
-                break;
-            }
-            hasher.update(&buf[..n]);
-            tmp.write_all(&buf[..n])?;
-        }
-        if overflowed {
-            drop(tmp);
-            out.warnings.push(format!(
-                "{} grew past staging limit while copying; recorded as reference only",
-                valid.label
-            ));
-            out.attachments.push(AttachmentRef {
-                id,
-                label: valid.label,
-                kind,
-                mode: AttachmentMode::Ref,
-                stored_path: None,
-                source_path: source_display,
-                bytes: Some(copied),
-                sha256_12: None,
-                reason: Some("exceeds_stage_limit".into()),
-                machine: None,
-            });
-            continue;
-        }
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(&target).map_err(|e| e.error)?;
-        File::open(&task_dir)?.sync_all()?;
-
-        let digest = hasher.finalize();
-        let sha256_12: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
-        ws_used = ws_used.saturating_add(copied);
-        total_used = total_used.saturating_add(copied);
-
-        let stored_rel = format!("{}/{}/{}", ws.as_str(), task.as_str(), file_name);
-        out.attachments.push(AttachmentRef {
-            id,
-            label: valid.label,
-            kind,
-            mode: AttachmentMode::Staged,
-            stored_path: Some(stored_rel),
-            source_path: source_display,
-            bytes: Some(copied),
-            sha256_12: Some(sha256_12),
-            reason: None,
-            machine: None,
-        });
+            },
+            &mut ws_used,
+            &mut total_used,
+        )?;
+        out.attachments.push(attachment);
+        out.warnings.extend(warning);
     }
 
     for raw in attach_ref {
@@ -541,16 +571,16 @@ pub fn stage_for_report(
             });
             continue;
         }
-        let valid = validate_local_regular_file(raw, paths)?;
-        let kind = classify_kind(&valid.label);
+        let (canonical_file, label, bytes) = validate_local_reference(raw, paths)?;
+        let kind = classify_kind(&label);
         out.attachments.push(AttachmentRef {
             id,
-            label: valid.label,
+            label,
             kind,
             mode: AttachmentMode::Ref,
             stored_path: None,
-            source_path: valid.canonical_file.to_string_lossy().into_owned(),
-            bytes: Some(valid.bytes),
+            source_path: canonical_file.to_string_lossy().into_owned(),
+            bytes: Some(bytes),
             sha256_12: None,
             reason: Some("explicit_ref".into()),
             machine: None,
@@ -558,6 +588,151 @@ pub fn stage_for_report(
     }
 
     Ok(out)
+}
+
+/// A file to stage: its label, the opened file to copy, what to record as
+/// its source, its expected size, and the machine it came from.
+pub(super) struct Source {
+    pub label: String,
+    pub file: File,
+    pub display: String,
+    pub bytes: u64,
+    pub machine: Option<String>,
+}
+
+/// Copy the already opened `src` into a new private file `target` while
+/// hashing it, stopping once more than `limit` bytes were read. Nothing is
+/// reopened by path: the bytes are those of the object the caller validated
+/// (a regular file from [`open_regular`], so reads never block), even if its
+/// path was replaced since. Returns the size and full SHA-256, or the bytes
+/// read when the limit was exceeded (nothing is left behind then).
+pub(super) fn copy_capped(
+    src: &mut File,
+    target: &Path,
+    limit: u64,
+) -> Result<std::result::Result<(u64, String), u64>> {
+    let dir = target.parent().context("staging target has no parent")?;
+    no_links(target, SymlinkMessage::WithPath)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > limit {
+            return Ok(Err(copied));
+        }
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])?;
+    }
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    File::open(dir)?.sync_all()?;
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(Ok((copied, digest)))
+}
+
+/// Stage one file as attachment `a<index>` of `task` within the per-file,
+/// workstream and total budgets, or record a truthful reference with the
+/// reason it was not copied.
+pub(super) fn stage_one(
+    paths: &CoordPaths,
+    ws: &WsId,
+    task: &TaskId,
+    index: usize,
+    mut source: Source,
+    ws_used: &mut u64,
+    total_used: &mut u64,
+) -> Result<(AttachmentRef, Option<String>)> {
+    let id = format!("{}-a{index}", task.as_str());
+    let kind = classify_kind(&source.label);
+    let reference = |bytes: u64, reason: &str| AttachmentRef {
+        id: id.clone(),
+        label: source.label.clone(),
+        kind,
+        mode: AttachmentMode::Ref,
+        stored_path: None,
+        source_path: source.display.clone(),
+        bytes: Some(bytes),
+        sha256_12: None,
+        reason: Some(reason.into()),
+        machine: source.machine.clone(),
+    };
+    if source.bytes > MAX_STAGE_FILE_BYTES {
+        let warning = format!(
+            "{} exceeds 10 MiB stage limit ({} bytes); recorded as reference only",
+            source.label, source.bytes
+        );
+        return Ok((reference(source.bytes, "exceeds_stage_limit"), Some(warning)));
+    }
+    if ws_used.saturating_add(source.bytes) > MAX_STAGE_WS_BYTES
+        || total_used.saturating_add(source.bytes) > MAX_STAGE_TOTAL_BYTES
+    {
+        let warning = format!(
+            "{} exceeds staging storage budget; recorded as reference only",
+            source.label
+        );
+        return Ok((reference(source.bytes, "budget_exceeded"), Some(warning)));
+    }
+    let task_dir = paths.artifacts_task(ws, task);
+    ensure_dir_private(&paths.artifacts)?;
+    ensure_dir_private(&paths.artifacts_ws(ws))?;
+    ensure_dir_private(&task_dir)?;
+    let file_name = format!("a{index}-{}", sanitize_filename(&source.label));
+    let limit = MAX_STAGE_FILE_BYTES
+        .min(MAX_STAGE_WS_BYTES.saturating_sub(*ws_used))
+        .min(MAX_STAGE_TOTAL_BYTES.saturating_sub(*total_used));
+    let (copied, digest) = match copy_capped(&mut source.file, &task_dir.join(&file_name), limit)? {
+        Ok(done) => done,
+        Err(read) => {
+            let warning = format!(
+                "{} grew past staging limit while copying; recorded as reference only",
+                source.label
+            );
+            return Ok((reference(read, "exceeds_stage_limit"), Some(warning)));
+        }
+    };
+    *ws_used = ws_used.saturating_add(copied);
+    *total_used = total_used.saturating_add(copied);
+    Ok((
+        AttachmentRef {
+            id,
+            label: source.label,
+            kind,
+            mode: AttachmentMode::Staged,
+            stored_path: Some(format!("{}/{}/{}", ws.as_str(), task.as_str(), file_name)),
+            source_path: source.display,
+            bytes: Some(copied),
+            sha256_12: Some(digest[..12].to_owned()),
+            reason: None,
+            machine: source.machine,
+        },
+        None,
+    ))
+}
+
+/// Stage a file fetched from a remote host as attachment `a<index>`.
+pub(super) fn stage_fetched(
+    paths: &CoordPaths,
+    ws: &WsId,
+    task: &TaskId,
+    index: usize,
+    source: Source,
+) -> Result<(AttachmentRef, Option<String>)> {
+    paths.ensure()?;
+    let mut ws_used = dir_bytes(&paths.artifacts_ws(ws));
+    let mut total_used = dir_bytes(&paths.artifacts);
+    stage_one(paths, ws, task, index, source, &mut ws_used, &mut total_used)
 }
 
 #[derive(Clone, Debug)]
@@ -660,7 +835,9 @@ fn check_availability(paths: &CoordPaths, rec: &AttachmentRec) -> Availability {
     if rec.pruned {
         return Availability::Pruned;
     }
-    if rec.machine.is_some() {
+    // A reference to a file on another machine cannot be opened here; a
+    // staged copy of it is a local file like any other.
+    if rec.machine.is_some() && rec.mode == AttachmentMode::Ref {
         return Availability::Remote;
     }
     match rec.mode {
@@ -785,10 +962,11 @@ pub fn list(ctx: &Ctx, ws_filter: Option<&str>, task_filter: Option<&str>) -> Re
                 Availability::Available(_, len) => Some(len),
                 _ => rec.bytes,
             };
+            // A remote source string is display text, never a local path.
             let resolved = avail
                 .path()
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| rec.source_path.clone());
+                .or_else(|| rec.machine.is_none().then(|| rec.source_path.clone()));
             let unsafe_reason = match &avail {
                 Availability::Unsafe(msg) => Some(msg.as_str()),
                 _ => None,
@@ -1054,7 +1232,7 @@ pub fn detect_raster_dimensions(bytes: &[u8]) -> Option<RasterInfo> {
     None
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(super) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -1084,6 +1262,45 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Strict standard base64 with padding; `None` for any malformed input.
+pub(super) fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let chunks = bytes.len() / 4;
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let pad = chunk.iter().rev().take_while(|c| **c == b'=').count();
+        if pad > 2 || (pad > 0 && i + 1 != chunks) {
+            return None;
+        }
+        let mut triple = 0u32;
+        for c in &chunk[..4 - pad] {
+            triple = (triple << 6) | value(*c)?;
+        }
+        triple <<= 6 * pad as u32;
+        out.push((triple >> 16) as u8);
+        if pad < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
 }
 
 pub fn preview_image(ctx: &Ctx, id: &str, inline_bytes: bool) -> Result<Value> {
@@ -1626,6 +1843,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_file_is_recorded_as_a_reference() {
+        // Root reads a mode 0000 file anyway, so the case cannot arise there.
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let paths = CoordPaths::new(&temp.path().join("data"));
+        let ws = WsId::parse("ws-abc234").unwrap();
+        let task = TaskId::new(&ws, 1);
+        let locked = temp.path().join("locked.log");
+        fs::write(&locked, "not readable").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let staged = stage_for_report(&paths, &ws, &task, 1, &[], &[locked], None).unwrap();
+        let reference = &staged.attachments[0];
+        assert_eq!(reference.mode, AttachmentMode::Ref);
+        assert_eq!(reference.reason.as_deref(), Some("explicit_ref"));
+        assert_eq!(reference.bytes, Some(12));
+        assert_eq!(reference.label, "locked.log");
+    }
+
+    #[test]
     fn base64_encoder_matches_rfc4648() {
         assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");
@@ -1719,6 +1958,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 10,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (
@@ -1734,6 +1975,7 @@ mod tests {
                             created_ms: 1,
                             session: None,
                             resumed: false,
+                            remote: None,
                         },
                     ),
                     (
@@ -1803,6 +2045,7 @@ mod tests {
                         Kind::TaskClosed {
                             reason: "accepted".into(),
                             outcome: Some(TaskOutcome::Accepted),
+                            remote: None,
                         },
                     ),
                     (

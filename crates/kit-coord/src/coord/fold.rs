@@ -26,11 +26,13 @@ fn counter(value: &str, counter: &mut u64) {
 
 fn block(t: &mut Task, e: &Entry, text: String, outcome: super::kinds::Outcome) {
     if let Some(item) = &mut t.blocked {
+        item.revision = e.seq;
         item.text = text;
         item.outcome = outcome;
     } else {
         t.blocked = Some(BlockedEpisode {
             seq: e.seq,
+            revision: e.seq,
             since_ms: e.ts_ms,
             text,
             outcome,
@@ -72,19 +74,32 @@ pub fn apply(s: &mut State, e: &Entry) {
         .and_then(|id| s.tasks.get(id))
         .and_then(|t| t.blocked.as_ref())
         .map(|item| item.seq);
+    // A send answers nothing asked after the sender looked.
+    let answered_upto = match &kind {
+        Kind::TaskSent {
+            answers_upto: Some(upto),
+            ..
+        } => *upto,
+        _ => u64::MAX,
+    };
     project(s, e, kind);
     if let Some((id, episode_seq)) = e.task.as_ref().zip(prior_episode) {
-        close_episode_questions(s, e, id, episode_seq);
+        if s.tasks.get(id).is_some_and(|t| t.blocked.is_none()) {
+            answer_questions(s, e, id, episode_seq..=answered_upto);
+        }
     }
 }
-/// Answers the open questions about a task's blocked episode once an entry has
-/// ended the episode, so the person is not left with a question nobody waits on.
-fn close_episode_questions(s: &mut State, e: &Entry, id: &super::ids::TaskId, episode_seq: u64) {
-    if !s.tasks.get(id).is_some_and(|t| t.blocked.is_none()) {
-        return;
-    }
+/// Answers a task's open person questions asked within `asked`, once what
+/// they were about is resolved, so the person is not left with a question
+/// nobody waits on.
+fn answer_questions(
+    s: &mut State,
+    e: &Entry,
+    id: &super::ids::TaskId,
+    asked: std::ops::RangeInclusive<u64>,
+) {
     for q in s.questions.values_mut().filter(|q| {
-        q.task.as_ref() == Some(id) && q.asked_seq >= episode_seq && q.answered.is_none()
+        q.task.as_ref() == Some(id) && asked.contains(&q.asked_seq) && q.answered.is_none()
     }) {
         q.answered = Some(Answer {
             text: "Resolved by delegate state change.".into(),
@@ -222,6 +237,8 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             follows,
             role_hash,
             brief_bytes,
+            host,
+            usage: _,
         } => {
             let (Some(id), Some(ws_id)) = (&e.task, &e.ws) else {
                 anomaly(s, e, "task or workstream missing");
@@ -283,6 +300,15 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     person_turns: 0,
                     working_ms: 0,
                     attachments: Vec::new(),
+                    host,
+                    remote_binding: None,
+                    remote_seq: 0,
+                    host_state: None,
+                    remote_ambiguous: None,
+                    remote_cleanup: None,
+                    launch_unresolved: false,
+                    remote_close: None,
+                    send_pending: None,
                 },
             );
         }
@@ -296,6 +322,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             created_ms,
             session,
             resumed: _,
+            remote,
         } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
@@ -328,12 +355,23 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 r.ws = e.ws.clone();
             }
             t.terminal = Some(terminal);
+            t.launch_unresolved = false;
             t.tab = tab;
             t.space = Some(space);
             t.cwd = Some(cwd);
             t.pid = pid;
             t.created_ms = Some(created_ms);
             t.session = session;
+            if let Some(remote) = remote {
+                // The first binding is kept for good: later reports validate against it.
+                if t.remote_binding.is_none() {
+                    t.remote_binding = Some(remote);
+                }
+                // A remote tab intent is consumed only once its start is durable.
+                let task = e.task.clone();
+                s.intents
+                    .retain(|_, i| !(i.r.remote.is_some() && i.task == task));
+            }
         }
         Kind::TaskLaunchDetails {
             terminal,
@@ -362,7 +400,11 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 }
             }
         }
-        Kind::TaskSent { terminal, .. } => {
+        Kind::TaskSent {
+            terminal,
+            answers_upto,
+            ..
+        } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
                 return;
@@ -374,28 +416,47 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 anomaly(s, e, "invalid task send");
                 return;
             }
+            t.last_activity_seq = e.seq;
+            t.terminal = Some(terminal);
+            t.send_pending = None;
+            // A question recorded after the sender looked stays open with
+            // the questions asked about it; only the earlier ones are answered.
+            let newer = t
+                .blocked
+                .as_ref()
+                .filter(|item| answers_upto.is_some_and(|upto| item.revision > upto))
+                .map(|item| item.seq);
+            if let (Some(episode), Some(upto), Some(id)) = (newer, answers_upto, &e.task) {
+                answer_questions(s, e, id, episode..=upto);
+                return;
+            }
             t.state = TaskState::Running;
             t.state_since_ms = e.ts_ms;
             t.report = None;
             t.blocked = None;
             t.stalled = None;
             t.stalled_ms = None;
-            t.last_activity_seq = e.seq;
-            t.terminal = Some(terminal);
         }
         Kind::TaskReported {
             outcome,
             summary,
             result,
             attachments,
+            remote,
         } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
                 return;
             };
-            if !matches!(t.state, TaskState::Running | TaskState::Reported) {
+            // A remote report filed before its agent was lost is still shown;
+            // the task stays dormant and says so separately.
+            let dormant = remote.is_some() && t.state == TaskState::Dormant;
+            if !matches!(t.state, TaskState::Running | TaskState::Reported) && !dormant {
                 anomaly(s, e, "invalid task report");
                 return;
+            }
+            if let Some(r) = &remote {
+                t.remote_seq = t.remote_seq.max(r.seq);
             }
             let report_kind = match outcome {
                 super::kinds::Outcome::Done => "done",
@@ -421,17 +482,29 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     pruned_reason: None,
                 });
             }
-            t.state = TaskState::Reported;
-            t.state_since_ms = e.ts_ms;
-            t.report = Some(outcome);
-            t.summary = Some(summary);
-            t.result = result;
+            // While a remote question waits for the person, a generic blocked
+            // report does not replace what the board shows.
+            let keeps_question = remote.is_some()
+                && outcome == super::kinds::Outcome::Blocked
+                && t.blocked
+                    .as_ref()
+                    .is_some_and(|b| b.outcome == super::kinds::Outcome::Question);
+            if !dormant {
+                t.state = TaskState::Reported;
+                t.state_since_ms = e.ts_ms;
+            }
+            t.result = result.or_else(|| if dormant { t.result.take() } else { None });
             t.start_blocked = None;
             t.stalled = None;
             t.start_blocked_ms = None;
             t.stalled_ms = None;
             t.reported_seq = Some(e.seq);
             t.attention = None;
+            if keeps_question {
+                return;
+            }
+            t.report = Some(outcome);
+            t.summary = Some(summary);
             if matches!(
                 outcome,
                 super::kinds::Outcome::Blocked | super::kinds::Outcome::Question
@@ -455,14 +528,19 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
         Kind::TaskProgress {
             summary,
             attachments,
+            remote,
         } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
                 return;
             };
-            if !matches!(t.state, TaskState::Running | TaskState::Reported) {
+            let dormant = remote.is_some() && t.state == TaskState::Dormant;
+            if !matches!(t.state, TaskState::Running | TaskState::Reported) && !dormant {
                 anomaly(s, e, "invalid task progress");
                 return;
+            }
+            if let Some(r) = &remote {
+                t.remote_seq = t.remote_seq.max(r.seq);
             }
             for att in attachments {
                 t.attachments.push(AttachmentRec {
@@ -504,7 +582,9 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             t.state_since_ms = e.ts_ms;
             t.terminal = None;
         }
-        Kind::TaskClosed { outcome, .. } => {
+        Kind::TaskClosed {
+            outcome, remote, ..
+        } => {
             let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
                 return;
@@ -518,6 +598,103 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
             t.outcome = outcome;
             t.blocked = None;
             t.attention = None;
+            t.send_pending = None;
+            // Closing a remote task always ends in host cleanup: the watcher
+            // retries the host's `forget` until the agent no longer runs.
+            if let (Some(close), Some(host)) = (&remote, &t.host) {
+                t.remote_cleanup = Some(if close.discard_unread {
+                    format!(
+                        "{} discards unread entries and removes its records of {} once the agent no longer runs",
+                        host.machine,
+                        t.id.as_str()
+                    )
+                } else {
+                    format!(
+                        "{} removes its records of {} once the agent no longer runs",
+                        host.machine,
+                        t.id.as_str()
+                    )
+                });
+            }
+            // Only a close that sealed the host settles an issued launch, and
+            // only when the seal showed no dispatch: a dispatch without a
+            // record is journaled as ambiguous before the close, and its
+            // cleanup settles it once the host proves the outcome.
+            if remote.as_ref().is_some_and(|close| close.final_seq.is_some())
+                && t.remote_ambiguous.is_none()
+            {
+                t.launch_unresolved = false;
+            }
+            t.remote_close = remote;
+            // A closed task is never launched: its remote tab intent is
+            // retired, as a start or an ambiguity retires it.
+            let task = e.task.clone();
+            s.intents
+                .retain(|_, i| !(i.r.remote.is_some() && i.task == task));
+        }
+        Kind::TaskRemotePrepared { cwd, checkout, exe } => {
+            let task = e.task.clone();
+            let Some(i) = s
+                .intents
+                .values_mut()
+                .find(|i| i.task == task && i.r.remote.is_some())
+            else {
+                anomaly(s, e, "no remote intent");
+                return;
+            };
+            if let Some(p) = &mut i.r.remote {
+                p.cwd = cwd;
+                p.checkout = Some(checkout);
+                p.exe = Some(exe);
+            }
+            if let Some(t) = task.as_ref().and_then(|id| s.tasks.get_mut(id)) {
+                t.launch_unresolved = true;
+            }
+        }
+        Kind::TaskRemoteAmbiguous { reason } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.remote_ambiguous = Some(reason);
+            let task = e.task.clone();
+            s.intents
+                .retain(|_, i| !(i.r.remote.is_some() && i.task == task));
+        }
+        Kind::TaskRemoteRejected { seq, .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.remote_seq = t.remote_seq.max(seq);
+        }
+        Kind::TaskRemoteCleanup { pending, summary } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.remote_cleanup = pending.then_some(summary);
+        }
+        Kind::TaskLaunchSettled { .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.launch_unresolved = false;
+        }
+        Kind::TaskSendPending { terminal, .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.send_pending = Some((e.seq, terminal));
+        }
+        Kind::TaskSendFailed { .. } | Kind::TaskSendUnconfirmed { .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            t.send_pending = None;
         }
         Kind::TaskTurn {
             origin, working_ms, ..
@@ -624,9 +801,20 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 item.last_reminded_ms = e.ts_ms;
             }
         }
-        Kind::TaskNote { .. } => {
-            if !e.task.as_ref().is_some_and(|id| s.tasks.contains_key(id)) {
+        Kind::TaskHost { state, .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
                 anomaly(s, e, "unknown task");
+                return;
+            };
+            t.host_state = (state != "connected").then_some(state);
+        }
+        Kind::TaskNote { remote, .. } => {
+            let Some(t) = e.task.as_ref().and_then(|id| s.tasks.get_mut(id)) else {
+                anomaly(s, e, "unknown task");
+                return;
+            };
+            if let Some(r) = &remote {
+                t.remote_seq = t.remote_seq.max(r.seq);
             }
         }
         Kind::ResIntent(r) => {
@@ -663,7 +851,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 if let Some(seq) = s
                     .intents
                     .iter()
-                    .find(|(_, i)| fulfils(i, e, &r))
+                    .find(|(_, i)| i.r.remote.is_none() && fulfils(i, e, &r))
                     .map(|(seq, _)| *seq)
                 {
                     s.intents.remove(&seq);
@@ -845,6 +1033,12 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 return;
             }
             counter(&qid, &mut s.counters.question);
+            let about_revision = e
+                .task
+                .as_ref()
+                .and_then(|id| s.tasks.get(id))
+                .and_then(|t| t.blocked.as_ref())
+                .map(|item| item.revision);
             s.questions.insert(
                 qid,
                 Question {
@@ -854,6 +1048,7 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                     task: e.task.clone(),
                     asked_seq: e.seq,
                     asked_ms: e.ts_ms,
+                    about_revision,
                     answered: None,
                 },
             );
@@ -872,10 +1067,12 @@ fn project(s: &mut State, e: &Entry, kind: Kind) {
                 seq: e.seq,
                 ts_ms: e.ts_ms,
             });
+            // Only what the question was asked about is resolved: a newer
+            // report keeps the task blocked.
             if let Some(t) = q.task.as_ref().and_then(|id| s.tasks.get_mut(id)) {
                 if t.blocked
                     .as_ref()
-                    .is_some_and(|item| item.seq <= q.asked_seq)
+                    .is_some_and(|item| q.about_revision.is_some_and(|r| item.revision <= r))
                 {
                     t.blocked = None;
                 }

@@ -245,6 +245,51 @@ In the Coordinator dialog, choose **Clear context** to request a fresh session
 when the coordinator is idle. While waiting, **Restart now** offers a
 confirmation before interrupting a turn. The prior session remains in history.
 
+### Delegate host setup
+
+A coordinator can place a task into an existing Space of another Herdr
+machine. That machine, the delegate host, runs the same `kit-coord` binary
+with its own data directory; it starts no coordinator or watcher and only
+answers requests the coordinator signs with a key the two share. Add the host
+as a Herdr machine first (`hc machine add <machine>`).
+
+1. On the delegate host, the host operator lists the coordinator in
+   `<data-dir>/coord/delegate.json` by its Herdr core id (`hc server status
+   --json` on the coordinator's machine), with the folders tasks may run in
+   and the roles they may use. Roles come from the host's own
+   `<data-dir>/coord/roles` and must be `omp` roles whose program resolves to
+   an installed native executable:
+
+   ```json
+   {"origins":{"<coordinator core id>":{"name":"<label>","cwd_roots":["/path/to/repos"],"roles":["coord-default"]}}}
+   ```
+
+2. On the coordinator's machine, the person enrolls the machine while it is
+   connected:
+
+   ```sh
+   <data-dir>/bin/kit-coord machines enroll <machine> --host-cli /path/to/host/kit-coord --host-data-dir /path/to/host/data
+   ```
+
+   `--host-cli` and `--host-data-dir` name the host's binary and data
+   directory, as absolute paths on the host; the coordinator's own data
+   directory stays the global `--data-dir`, and the two may be the same path.
+   This reads the machine's core id from `hc machine ls`, generates
+   a key in `<data-dir>/coord/remote-keys/<machine>.key`, hands it to the
+   host, which stores it in `<host data dir>/coord/origin-keys/<coordinator
+   core id>.key`, and writes `<data-dir>/coord/machines.json`. Neither side
+   ever replaces an existing key; the command prints only the key's
+   fingerprint.
+
+3. Place a task with `kit-coord task start --rung 3 --space <machine>/<space-id> …`.
+   The board shows its host and whether that host is reachable.
+
+To unenroll, delete the machine's entry from `machines.json` and its key file
+on the coordinator's machine, and the coordinator's entry from `delegate.json`
+and its key file on the host. Key files and their directories must be owned
+by the user with modes 0600 and 0700; anything else is refused rather than
+fixed.
+
 ### Blocked delegates
 
 The Coordinator dialog and each new coordinator session's startup read keep a **Needs you**

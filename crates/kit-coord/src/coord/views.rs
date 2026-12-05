@@ -33,11 +33,11 @@ pub struct Counts {
 pub fn attention(state: &State, coordinator_word: Option<&str>) -> Vec<Attention> {
     let mut items = Vec::new();
     for (qid, q) in state.questions.iter().filter(|(_, q)| q.answered.is_none()) {
+        // One about an older revision of the episode stays its own row.
         if q.task
             .as_ref()
             .and_then(|id| state.tasks.get(id))
-            .and_then(|t| t.blocked.as_ref())
-            .is_some_and(|item| q.asked_seq >= item.seq)
+            .is_some_and(|t| t.blocked.as_ref().is_some_and(|item| q.stands_for(&t.id, item)))
         {
             continue;
         }
@@ -55,9 +55,10 @@ pub fn attention(state: &State, coordinator_word: Option<&str>) -> Vec<Attention
     }
     for t in state.tasks.values() {
         if let Some(item) = &t.blocked {
-            let question = state.questions.iter().find(|(_, q)| {
-                q.answered.is_none() && q.task.as_ref() == Some(&t.id) && q.asked_seq >= item.seq
-            });
+            let question = state
+                .questions
+                .iter()
+                .find(|(_, q)| q.stands_for(&t.id, item));
             items.push(Attention {
                 id: format!("blocked-{}", item.seq),
                 kind: if item.outcome == Outcome::Question {
@@ -170,10 +171,30 @@ fn task_json(t: &Task) -> Value {
     if let Some(effort) = &t.effort {
         obj["effort"] = json!(effort);
     }
+    obj["host"] = json!(host_name(t));
+    obj["host_state"] = json!(host_state(t));
+    if let Some(reason) = &t.remote_ambiguous {
+        obj["remote_ambiguous"] = json!(reason);
+    }
+    if t.launch_unresolved {
+        obj["launch_unresolved"] = json!(true);
+    }
+    if let Some(cleanup) = &t.remote_cleanup {
+        obj["remote_cleanup"] = json!(cleanup);
+    }
     if !t.attachments.is_empty() {
         obj["attachments"] = json!(t.attachments);
     }
     obj
+}
+
+/// `local`, or the machine a remote task runs on.
+fn host_name(t: &Task) -> &str {
+    t.host.as_ref().map_or("local", |h| h.machine.as_str())
+}
+/// The task host's reachability: `connected` unless an episode is open.
+fn host_state(t: &Task) -> &str {
+    t.host_state.as_deref().unwrap_or("connected")
 }
 
 fn ws_json(state: &State, w: &Ws) -> Value {
@@ -247,6 +268,20 @@ pub fn board_text(state: &State, now_ms: u64, all: bool) -> String {
                 format!("{:?}", t.state)
             };
             out.push_str(&format!("- {}: {} ({label})", t.id.as_str(), t.title));
+            if t.host.is_some() {
+                out.push_str(&format!(" [host {}: {}]", host_name(t), host_state(t)));
+                if t.remote_ambiguous.is_some() {
+                    out.push_str(" [launch ambiguous: retained, never driven]");
+                }
+                if t.launch_unresolved && t.remote_ambiguous.is_some() {
+                    out.push_str(" [launch dispatched without proof: kept until its pane appears or the host restarts]");
+                } else if t.launch_unresolved {
+                    out.push_str(" [launch unresolved: sealed once the host is reachable]");
+                }
+                if t.remote_cleanup.is_some() {
+                    out.push_str(" [host cleanup pending]");
+                }
+            }
             if let Some(summary) = &t.summary {
                 out.push_str(&format!(" — {summary}"));
             }

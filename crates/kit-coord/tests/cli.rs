@@ -17,8 +17,8 @@ struct Harness {
 }
 /// Programs the fake `hc` script and kit-coord itself run, linked into the
 /// isolated test `PATH`.
-const TOOLS: [&str; 9] = [
-    "basename", "mkdir", "ls", "grep", "sort", "head", "cat", "rm", "git",
+const TOOLS: [&str; 11] = [
+    "basename", "mkdir", "ls", "grep", "sort", "head", "cat", "rm", "git", "base64", "tr",
 ];
 /// Agent programs the tests pretend are installed: the known harnesses and
 /// the `runner` used by test role files.
@@ -287,7 +287,7 @@ fn federated_and_ambiguous_spaces_are_not_launched() {
     fs::write(&brief, "Work").unwrap();
     h.install_roles();
     for (id, spaces, expected) in [
-        ("remote/sp", json!([]), "remote_placement_unsupported"),
+        ("remote/sp", json!([]), "remote_not_enrolled"),
         ("sp", json!([{"id":"sp","name":"Remote","folder":"/remote","machine":"remote","tabs":[]}]), "remote_placement_unsupported"),
         ("sp", json!([]), "space_unavailable"),
         ("sp", json!([
@@ -304,6 +304,212 @@ fn federated_and_ambiguous_spaces_are_not_launched() {
         assert_eq!(serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"], expected);
         assert_eq!(h.journal(), before);
         assert!(!h.calls("hc").lines().any(|line| line.contains("\trun\t")));
+    }
+}
+
+#[test]
+fn remote_serve_answers_with_exactly_one_json_object_on_stdout() {
+    let h = Harness::new();
+    let args = ["remote", "serve"];
+    let inside = h.command(&args).env("HC_TERMINAL_ID", "t1").output().unwrap();
+    assert_eq!(inside.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&inside.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "remote_from_terminal");
+    assert!(inside.stderr.is_empty());
+    // An unsigned request is refused by the authentication gate alone.
+    let unsigned = h.run(&args);
+    assert_eq!(unsigned.status.code(), Some(3));
+    let reply: Value = serde_json::from_slice(&unsigned.stdout).unwrap();
+    assert_eq!(reply["error"]["code"], "remote_unauthenticated");
+    assert!(h.calls("hc").is_empty());
+    assert!(h.journal().is_empty());
+}
+
+/// `kit-coord --data-dir <host> <args>` as the person on host B, whose `hc`
+/// reports core `core-b`.
+fn on_host(h: &Harness, host: &Path, args: &[&str]) -> Output {
+    let responses = h.root().join("fake-host/hc/responses");
+    fs::create_dir_all(&responses).unwrap();
+    fs::write(responses.join("server.default.out"), json!({"core": {"id": "core-b"}}).to_string())
+        .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_kit-coord"))
+        .env("HOME", h.root())
+        .env("PATH", h.root().join("bin"))
+        .env("FAKE_DIR", h.root().join("fake-host"))
+        .env("KIT_COORD_HC", &h.hc)
+        .env("KIT_COORD_HERDR_APP", &h.app)
+        .env_remove("HC_TERMINAL_ID")
+        .arg("--data-dir")
+        .arg(host)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A host B data dir under the harness that lists origin `core-a`.
+fn listing_host(h: &Harness, host: &Path) {
+    fs::create_dir_all(host.join("coord")).unwrap();
+    fs::write(
+        host.join("coord/delegate.json"),
+        json!({"origins": {"core-a": {"name": "origin", "cwd_roots": [h.root()], "roles": ["coord-default"]}}})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// Pair and enroll machine `m` from an origin whose data dir is `<A>`,
+/// naming `host_data_dir(<A>)` as the host's. The person makes a key file
+/// on the origin and pairs the host with it by hand; the fake host then
+/// runs the real kit-coord `remote serve` rooted in its own directory,
+/// whatever path the origin names. Checks that the origin's key and
+/// `machines.json` land under `<A>/coord`, that both sides hold the key of
+/// the file, and that the exec argv carries the named path. Returns the
+/// harness, `<A>` and the named host path.
+fn enroll_through_fake_host(host_data_dir: impl Fn(&Path) -> PathBuf) -> (Harness, PathBuf, String) {
+    let h = Harness::new();
+    let origin = h.root().join("data");
+    let named = host_data_dir(&origin).to_str().unwrap().to_owned();
+    let host = h.root().join("host-b");
+    listing_host(&h, &host);
+    h.queue("hc", "machine", &json!([{"name": "m", "id": "core-b", "state": "connected"}]));
+    h.queue("hc", "server", &json!({"core": {"id": "core-a"}}));
+    let handler = h.root().join("fake/hc/responses/exec.sh");
+    fs::write(
+        &handler,
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift 4\n\
+             out=$(FAKE_DIR='{}' '{}' --data-dir '{}' \"$@\" | base64 | tr -d '\\n')\n\
+             printf '{{\"code\":0,\"stdout\":\"%s\"}}\\n' \"$out\"\n",
+            h.root().join("fake-host").display(),
+            env!("CARGO_BIN_EXE_kit-coord"),
+            host.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&handler, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = h.root().join("pair.key");
+    let made = h.ok(&["machines", "keygen", file.to_str().unwrap()]);
+    let key = fs::read(&file).unwrap();
+    assert_eq!(key.len(), 32);
+    let secret: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    assert!(!made.to_string().contains(&secret));
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let paired = on_host(
+        &h,
+        &host,
+        &["remote", "pair", "--origin", "core-a", "--key-file", file.to_str().unwrap()],
+    );
+    assert!(paired.status.success(), "{}", String::from_utf8_lossy(&paired.stderr));
+    let paired: Value = serde_json::from_slice(&paired.stdout).unwrap();
+    assert_eq!(paired["fingerprint"], made["fingerprint"]);
+    let o = h.run(&[
+        "machines", "enroll", "m", "--host-cli", "/opt/kit/kit-coord", "--host-data-dir", &named,
+        "--key-file", file.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(out["core_id"], "core-b");
+    assert_eq!(out["fingerprint"], made["fingerprint"]);
+    let key_path = origin.join("coord/remote-keys/m.key");
+    assert_eq!(fs::read(&key_path).unwrap(), key);
+    assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(host.join("coord/origin-keys/core-a.key")).unwrap(), key);
+    let machines: Value =
+        serde_json::from_slice(&fs::read(origin.join("coord/machines.json")).unwrap()).unwrap();
+    assert_eq!(machines["machines"]["m"]["core_id"], "core-b");
+    assert_eq!(
+        machines["machines"]["m"]["cli"],
+        json!(["/opt/kit/kit-coord", "--data-dir", named])
+    );
+    let calls = h.calls("hc");
+    let exec = calls.lines().find(|l| l.contains("\texec\t")).unwrap();
+    assert!(
+        exec.ends_with(&format!("\t--\t/opt/kit/kit-coord\t--data-dir\t{named}\tremote\tserve")),
+        "{exec}"
+    );
+    (h, origin, named)
+}
+
+#[test]
+fn machines_enroll_keeps_the_key_in_the_origin_data_dir() {
+    // The host path names the other machine: nothing is written there on this one.
+    let (h, _, named) = enroll_through_fake_host(|origin| origin.with_file_name("host-data"));
+    assert!(!Path::new(&named).exists());
+    drop(h);
+    // Both machines may use the same path; the host's files stay on the host.
+    let (_h, origin, named) = enroll_through_fake_host(Path::to_path_buf);
+    assert_eq!(Path::new(&named), origin);
+    assert!(!origin.join("coord/origin-keys").exists());
+}
+
+/// Finding 1: the old exec bootstrap is gone, and only the person pairs a
+/// host: a managed delegate cannot, and keygen never replaces a file.
+#[test]
+fn only_the_person_pairs_a_host_and_no_bootstrap_installs_a_key() {
+    let h = Harness::new();
+    let data = h.root().join("data");
+    listing_host(&h, &data);
+    let file = h.root().join("pair.key");
+    h.ok(&["machines", "keygen", file.to_str().unwrap()]);
+    let again = h.run(&["machines", "keygen", file.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(3));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&again.stderr).unwrap()["error"]["code"],
+        "remote_key_exists"
+    );
+    // The old bootstrap request, the key on stdin.
+    let mut old = h.command(&["remote", "accept-origin", "--origin", "core-a"]);
+    old.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = old.spawn().unwrap();
+    use std::io::Write;
+    let _ = child.stdin.take().unwrap().write_all(&fs::read(&file).unwrap());
+    assert!(!child.wait_with_output().unwrap().status.success());
+    assert!(!data.join("coord/origin-keys").exists());
+    // A managed delegate terminal cannot pair.
+    let mut term: Value =
+        serde_json::from_str(include_str!("../src/coord/testdata/hc-get-agent.json")).unwrap();
+    term["labels"] =
+        json!({"coord.managed":"1","coord.role":"delegate","coord.task":"ws-aaaaaa-t1"});
+    h.queue("hc", "get", &term);
+    let pair = ["remote", "pair", "--origin", "core-a", "--key-file", file.to_str().unwrap()];
+    let o = h.command(&pair).env("HC_TERMINAL_ID", "t9").output().unwrap();
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&o.stderr).unwrap()["error"]["code"],
+        "forbidden_caller"
+    );
+    assert!(!data.join("coord/origin-keys").exists());
+    // The person can.
+    h.ok(&pair);
+    assert_eq!(
+        fs::read(data.join("coord/origin-keys/core-a.key")).unwrap(),
+        fs::read(&file).unwrap()
+    );
+}
+
+/// Finding 5: the explicit unenroll recoveries are the person's; a managed
+/// delegate can run neither.
+#[test]
+fn only_the_person_runs_the_unenroll_recoveries() {
+    let h = Harness::new();
+    let mut term: Value =
+        serde_json::from_str(include_str!("../src/coord/testdata/hc-get-agent.json")).unwrap();
+    term["labels"] =
+        json!({"coord.managed":"1","coord.role":"delegate","coord.task":"ws-aaaaaa-t1"});
+    for args in [
+        &["machines", "unenroll", "m", "--local-only"][..],
+        &["remote", "unpair", "--origin", "core-a"][..],
+    ] {
+        h.queue("hc", "get", &term);
+        let o = h.command(args).env("HC_TERMINAL_ID", "t9").output().unwrap();
+        assert_eq!(o.status.code(), Some(3), "{args:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&o.stderr).unwrap()["error"]["code"],
+            "forbidden_caller",
+            "{args:?}"
+        );
     }
 }
 

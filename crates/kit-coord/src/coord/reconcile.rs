@@ -2,12 +2,14 @@
 use super::{
     Ctx,
     adapter::{AppSnapshot, AppSpace, Term},
-    git,
+    error, git,
     ids::{TaskId, WsId},
     journal::{Journal, Locked},
     kinds::{Actor, Check, Entry, Kind, ResType, SessionRef},
     launch,
     release::{self, Mode},
+    remote::{self, Machines, Reach},
+    remote_place,
     rules::Facts,
     state::{Intent, ResourceRec, State, TaskState, WsState},
 };
@@ -17,18 +19,20 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// An intent older than this was not completed by the command that recorded it.
-const STALE_INTENT_MS: u64 = 120_000;
+pub const STALE_INTENT_MS: u64 = 120_000;
 
 pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>> {
     let before = j.last_seq()?;
     refresh_terminals(ctx, facts)?;
     let app = ctx.app.ls().ok();
     let history = j.read_after(0)?;
+    interrupted_sends(ctx, j)?;
     let mut lock = j.lock()?;
     let state = lock.state().clone();
-    for intent in state.intents.values().filter(|i| {
+    let stale = |i: &&Intent| ctx.now().saturating_sub(i.ts_ms) >= STALE_INTENT_MS;
+    for intent in state.intents.values().filter(stale).filter(|i| {
         (i.ws.is_some() || !matches!(i.r.r#type, ResType::Space | ResType::Tab))
-            && ctx.now().saturating_sub(i.ts_ms) >= STALE_INTENT_MS
+            && i.r.remote.is_none()
     }) {
         settle_intent(ctx, &mut lock, intent, &facts.terms, app.as_ref(), &history)?;
     }
@@ -37,6 +41,7 @@ pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>
     release_gone_resources(ctx, &mut lock, &state, app.as_ref())?;
     drop(lock);
     if let Some(app) = &app {
+        record_remote_tabs(ctx, j, &state, facts, app)?;
         for rec in state.resources.iter().filter(|r| r.owned && !r.released) {
             match rec.r.r#type {
                 ResType::Space => {
@@ -59,6 +64,35 @@ pub fn reconcile(ctx: &Ctx, j: &Journal, facts: &mut Facts) -> Result<Vec<Entry>
     j.read_after(before)
 }
 
+/// A follow-up whose sending command ended without recording an outcome:
+/// once the terminal lock the sender held for the whole send is free, it is
+/// recorded as unconfirmed, never sent again, and its questions stay open.
+fn interrupted_sends(ctx: &Ctx, j: &Journal) -> Result<()> {
+    let state = j.read_state()?;
+    for t in state.tasks.values() {
+        let Some((seq, terminal)) = &t.send_pending else {
+            continue;
+        };
+        let _sender_gone = match ctx.terminal_lock(terminal) {
+            Ok(guard) => guard,
+            Err(e) if error::exit_of(&e).0 == "terminal_busy" => continue,
+            Err(e) => return Err(e),
+        };
+        let mut lock = j.lock()?;
+        let pending = lock.state().tasks.get(&t.id).and_then(|t| t.send_pending.as_ref());
+        if pending.map(|(pending, _)| pending) != Some(seq) {
+            continue;
+        }
+        let reason = "the sending command ended without recording whether the follow-up arrived";
+        let entries = remote_place::send_unconfirmed(reason)
+            .into_iter()
+            .map(|kind| (Some(t.ws.clone()), Some(t.id.clone()), kind))
+            .collect();
+        lock.append(&Actor::Watcher, ctx.now(), entries)?;
+    }
+    Ok(())
+}
+
 fn note(
     ctx: &Ctx,
     lock: &mut Locked<'_>,
@@ -74,18 +108,44 @@ fn note(
     Ok(())
 }
 
+/// This machine's managed terminals and the machines' reachability. A remote
+/// agent is observed only through its authenticated host, by the watcher's
+/// remote workers; a federated listing never adds, removes or adopts one.
 fn refresh_terminals(ctx: &Ctx, facts: &mut Facts) -> Result<()> {
-    let addresses = ctx.hc.list(true, Some(("coord.managed", "1")))?;
-    let mut terms = BTreeMap::new();
-    for address in addresses {
-        if let Some(term) = ctx.hc.get(&address)? {
-            terms.insert(address, term);
+    let listing = ctx.hc.listing(true, Some(("coord.managed", "1")))?;
+    let mut terms: BTreeMap<String, Term> = facts
+        .terms
+        .iter()
+        .filter(|(a, _)| a.contains('/'))
+        .map(|(a, t)| (a.clone(), t.clone()))
+        .collect();
+    for address in listing.terminals.iter().filter(|a| !a.contains('/')) {
+        if let Some(term) = ctx.hc.get(address)? {
+            terms.insert(address.clone(), term);
         }
     }
+    let enrolled = Machines::load(&ctx.paths)
+        .map(|m| !m.machines.is_empty())
+        .unwrap_or(true);
+    facts.reach = if enrolled {
+        Reach::read(ctx).ok().map(|mut reach| {
+            // A machine the listing had to omit is not connected, whatever
+            // the machine list said a moment earlier.
+            for m in &listing.unreachable {
+                if let Some(known) = reach.machines.get_mut(&m.name) {
+                    known.state = m.state.clone();
+                }
+            }
+            reach
+        })
+    } else {
+        Some(Reach::default())
+    };
     facts.terms = terms;
     facts.initialized = true;
     Ok(())
 }
+
 
 /// Records a stale intent as created when its resource exists, as never created otherwise.
 fn settle_intent(
@@ -98,6 +158,7 @@ fn settle_intent(
 ) -> Result<()> {
     let runs_task = |t: &Term| {
         t.managed()
+            && remote::qualifier_of(&t.address).is_none()
             && intent
                 .task
                 .as_ref()
@@ -210,6 +271,7 @@ fn settle_intent(
             created_ms: term.created_ms,
             session,
             resumed: false,
+            remote: None,
         },
     )
 }
@@ -268,6 +330,7 @@ fn abandon_intent(ctx: &Ctx, lock: &mut Locked<'_>, intent: &Intent) -> Result<(
             Kind::TaskClosed {
                 reason: "launch interrupted".into(),
                 outcome: None,
+                remote: None,
             },
         )?;
     }
@@ -281,7 +344,7 @@ fn discover_sessions(ctx: &Ctx, lock: &mut Locked<'_>, state: &State) -> Result<
         let (Some(session), Some(cwd)) = (&task.session, &task.cwd) else {
             continue;
         };
-        if session.id.is_some() || task.state == TaskState::Closed {
+        if session.id.is_some() || task.state == TaskState::Closed || task.host.is_some() {
             continue;
         }
         let matcher = launch::task_session_matcher(&ctx.paths, &task.id, Some(&task.brief));
@@ -360,23 +423,26 @@ fn release_gone_resources(
     app: Option<&AppSnapshot>,
 ) -> Result<()> {
     // Coordinator space and tab identities are retained for lifecycle restarts.
+    // A remote tab is judged by its host in the remote pass.
     for rec in state.resources.iter().filter(|r| {
         (r.ws.is_some() || !matches!(r.r.r#type, ResType::Space | ResType::Tab))
             && r.owned
             && !r.released
             && r.r.r#type != ResType::Worktree
+            && remote::qualifier_of(&r.r.name).is_none()
     }) {
+        // One resource that cannot be checked now leaves the others to be checked.
         let gone = match rec.r.r#type {
-            ResType::Tab => ctx.hc.get(&rec.r.name)?.is_none(),
-            ResType::Space => app.is_some_and(|a| a.space(&rec.r.name).is_none()),
+            ResType::Tab => ctx.hc.get(&rec.r.name).map(|t| t.is_none()),
+            ResType::Space => Ok(app.is_some_and(|a| a.space(&rec.r.name).is_none())),
             ResType::Branch => match &rec.r.repo {
-                Some(repo) => !git::branch_exists(repo, &rec.r.name)?,
-                None => false,
+                Some(repo) => git::branch_exists(repo, &rec.r.name).map(|e| !e),
+                None => Ok(false),
             },
-            ResType::Worktree => false,
+            ResType::Worktree => Ok(false),
         };
-        if gone {
-            note(
+        match gone {
+            Ok(true) => note(
                 ctx,
                 lock,
                 &rec.ws,
@@ -386,7 +452,9 @@ fn release_gone_resources(
                     name: rec.r.name.clone(),
                     note: Some("gone".into()),
                 },
-            )?;
+            )?,
+            Ok(false) => {}
+            Err(e) => eprintln!("watch reconcile: {}: {e:#}", rec.r.name),
         }
     }
     Ok(())
@@ -479,7 +547,65 @@ fn align_space(
     Ok(())
 }
 
+/// Records the app tab of a remote task the start could not name: the one
+/// tab of its recorded space that holds exactly its terminal, while its host
+/// is connected and pinned. Remote tabs are never renamed here.
+fn record_remote_tabs(
+    ctx: &Ctx,
+    j: &Journal,
+    state: &State,
+    facts: &Facts,
+    app: &AppSnapshot,
+) -> Result<()> {
+    let Some(reach) = &facts.reach else {
+        return Ok(());
+    };
+    for t in state.tasks.values().filter(|t| {
+        t.state != TaskState::Closed && t.tab.is_none() && t.remote_binding.is_some()
+    }) {
+        let (Some(host), Some(binding), Some(space), Some(address)) =
+            (&t.host, &t.remote_binding, &t.space, &t.terminal)
+        else {
+            continue;
+        };
+        if reach.state(&host.machine, &host.core_id) != "connected" {
+            continue;
+        }
+        let shown = format!("{}/{}", host.machine, binding.incarnation.terminal);
+        let Some(space) = app.space(space) else {
+            continue;
+        };
+        let mut holders = space
+            .tabs
+            .iter()
+            .filter(|tab| tab.terminals.iter().any(|p| p.terminal == shown));
+        let (Some(tab), None) = (holders.next(), holders.next()) else {
+            continue;
+        };
+        if !tab.terminals.iter().all(|p| p.terminal == shown) {
+            continue;
+        }
+        let mut lock = j.lock()?;
+        note(
+            ctx,
+            &mut lock,
+            &Some(t.ws.clone()),
+            &Some(t.id.clone()),
+            Kind::TaskLaunchDetails {
+                terminal: address.clone(),
+                tab: Some(tab.id.clone()),
+                session: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn align_tab(ctx: &Ctx, state: &State, app: &AppSnapshot, rec: &ResourceRec) -> Result<()> {
+    if rec.r.name.contains('/') {
+        // Remote tabs are named once at launch, and only when wholly ours.
+        return Ok(());
+    }
     let Some((_, tab)) = app.tab_of(&rec.r.name) else {
         return Ok(());
     };
@@ -552,6 +678,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 0,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (
@@ -567,6 +695,7 @@ mod tests {
                             created_ms: 1,
                             session: Some(session),
                             resumed: false,
+                            remote: None,
                         },
                     ),
                 ],
@@ -776,6 +905,8 @@ mod tests {
                                 follows: None,
                                 role_hash: String::new(),
                                 brief_bytes: 0,
+                                host: None,
+                                usage: None,
                             },
                         ),
                         (Some(ws.clone()), Some(task.clone()), Kind::ResIntent(space)),
@@ -1048,6 +1179,8 @@ mod tests {
                             follows: None,
                             role_hash: String::new(),
                             brief_bytes: 0,
+                            host: None,
+                            usage: None,
                         },
                     ),
                     (
@@ -1063,6 +1196,7 @@ mod tests {
                             created_ms: 1,
                             session: Some(session),
                             resumed: false,
+                            remote: None,
                         },
                     ),
                 ],
