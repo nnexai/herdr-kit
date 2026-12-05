@@ -12,7 +12,7 @@ Everything else is record: rungs, resources, nudges, models, paths and watcher p
 
 ## Opening it
 
-The coordinator item in the bottom bar is the only entry point.
+The coordinator item in the kit row under the sidebar footer is the only entry point. When the sidebar is folded to a rail, the item shows only its icon, which still takes the attention colour.
 
 - **Running coordinator:** left-click opens the dialog. Right-click opens it in any state.
 - **Off or degraded:** left-click starts or repairs the coordinator.

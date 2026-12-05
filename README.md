@@ -323,7 +323,7 @@ read and consumed when that coordinator session starts successfully.
 
 ### Coordinator dialog
 
-Clicking the running coordinator status item in the bottom bar opens the
+Clicking the running coordinator status item under the sidebar footer opens the
 dialog. It shows needs-you items, your messages, coordinator replies and
 workstream receipts; each receipt can expand to a trace. The menu offers the
 Journal, raw terminal and Clear context. When off or degraded, the

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Rebase the herdr-kit layout on Herdr 0.1.19's new main layout (sheet sidebar,
+  tabs, rounded sheet, pane headers and Settings › Look options). The bottom
+  status row is gone; the coordinator status and Limits readout sit in a kit row
+  under the sidebar footer, and the provider name truncates when space is short.
+
 - Make native surfaces follow the active Herdr theme.
 
 - Pause Antigravity usage collection and hide its limits until supported usage

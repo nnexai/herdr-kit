@@ -1,6 +1,6 @@
 # Herdr Kit
 
-A native Herdr workbench with a compact bottom-right subscription readout and
+A native Herdr workbench with a compact subscription readout and
 agent coordinator. Independent kit-coord and kit-usage packages work without
 each other or the optional manager. The layout composes their readouts; see the
 [package guide](docs/coordinator/monorepo-p2.md).
@@ -9,11 +9,14 @@ each other or the optional manager. The layout composes their readouts; see the
 
 ## What you see
 
-Keep the stock Herdr Spaces/Agents sidebar, tab bar, terminal panes, Files and
-Changes panels. In the existing 28px statusbar, preserve machine, branch and
-agent indicators on the left. Place the compact Limits readout beside the
-coordinator status on the right, with no extra row. Use the current theme and
-normal Herdr UI font. Narrow bars omit the provider name. Hovering shows a
+Build on Herdr's own layout (0.1.19 and later): the sheet sidebar,
+tab row, rounded sheet with pane headers, the Files and Changes panels, and its
+Settings › Look options. A 28px kit row under the sidebar footer holds the
+coordinator status on the left and the compact Limits readout on the right.
+It does not repeat the machine, branch or agent counts that Herdr already
+shows. Use the current theme and normal Herdr UI font. When space runs short, the
+provider name truncates first. When the sidebar folds to a rail, only the
+coordinator icon remains. Hovering shows a
 compact anchored peak-usage card rather than a single-line dump of every
 window; click for a native subscription-details dialog with recessed provider
 sections, aligned full-width meters, all anonymous accounts, source timestamps,
